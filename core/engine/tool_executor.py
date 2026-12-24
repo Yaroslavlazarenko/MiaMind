@@ -49,8 +49,12 @@ class ToolExecutorService:
         tts_service = get_tts_service()
         
         for call in tool_calls:
-            logger.info(f"LLM called tool: {call.name} with args {call.args}")
             args = call.args if isinstance(call.args, dict) else {}
+            safe_args_log = {
+                k: (f"<{len(v)} bytes>" if k in ("_audio_bytes", "_image_bytes") and isinstance(v, (bytes, bytearray)) else v)
+                for k, v in args.items()
+            }
+            logger.info(f"LLM called tool: {call.name} with args {safe_args_log}")
                 
             if call.name == ToolName.ADD_REACTION.value:
                 emoji = args.get("emoji")
@@ -215,20 +219,33 @@ class ToolExecutorService:
                         async with ChatActionSender.upload_photo(bot=last_message.bot, chat_id=last_message.chat.id):
                             photo_file = BufferedInputFile(image_bytes, filename="image.jpg")
                             
-                            # Deduplicate caption: if custom_caption is set and matches response_text, clear response_text
-                            caption = custom_caption or None
-                            if not caption and response_text and len(response_text) <= 1024:
-                                # Short response_text becomes the photo caption cleanly
-                                caption = response_text
+                            # Deduplicate / merge caption and response_text so a single image doesn't spawn two comments
+                            cap_clean = custom_caption.strip()
+                            resp_clean = response_text.strip() if response_text else ""
+                            caption = cap_clean or None
+                            if not cap_clean and resp_clean and len(resp_clean) <= 1024:
+                                caption = resp_clean
                                 response_text = ""
-                            elif custom_caption and response_text:
-                                # If response_text is just an exact or near duplicate of the caption, don't double send it
-                                if response_text.strip().lower() == custom_caption.strip().lower() or response_text.strip() in custom_caption:
+                            elif cap_clean and resp_clean:
+                                if resp_clean.lower() == cap_clean.lower() or resp_clean.lower() in cap_clean.lower():
                                     response_text = ""
-                                # Otherwise, response_text is a genuine long follow-up story/continuation — keep it so it sends after the photo!
+                                elif cap_clean.lower() in resp_clean.lower() and len(resp_clean) <= 1024:
+                                    caption = resp_clean
+                                    response_text = ""
+                                elif len(cap_clean) + 2 + len(resp_clean) <= 1024:
+                                    caption = f"{cap_clean}\n\n{resp_clean}"
+                                    response_text = ""
+                                # Otherwise, response_text is a genuinely long follow-up — send it after the photo
                                 
                             sent_msg = await last_message.answer_photo(photo=photo_file, caption=caption)
-                        db_response_text = f"🎨 [Сгенерировано изображение]: {prompt}"
+                        gen_file_id = sent_msg.photo[-1].file_id if sent_msg and sent_msg.photo else None
+                        meta_parts = ["Сгенерировано изображение"]
+                        if gen_file_id:
+                            meta_parts.append(f"FileID: {gen_file_id}")
+                        db_lines = [f"🎨 [{'. '.join(meta_parts)}]: {prompt}"]
+                        if caption:
+                            db_lines.append(f"Caption: {caption}")
+                        db_response_text = "\n".join(db_lines)
                     except Exception as e:
                         logger.error(f"Failed to send generated photo: {e}")
                 bot_msg_to_save = sent_msg
@@ -256,19 +273,38 @@ class ToolExecutorService:
                     audio_input = audio_url
 
                 if audio_input:
+                    logger.info(f"SEND_MUSIC delivering audio to chat {last_message.chat.id}: title={title!r}, performer={performer!r}, generated={bool(args.get('_is_generated'))}")
                     try:
                         async with ChatActionSender.upload_voice(bot=last_message.bot, chat_id=last_message.chat.id):
                             caption = custom_caption or None
-                            sent_msg = await last_message.answer_audio(
-                                audio=audio_input,
-                                title=title,
-                                performer=performer,
-                                caption=caption
-                            )
+                            if args.get("_is_generated") and not caption and response_text and len(response_text) <= 1024:
+                                caption = response_text
+                                response_text = ""
+                            try:
+                                sent_msg = await last_message.answer_audio(
+                                    audio=audio_input,
+                                    title=title,
+                                    performer=performer,
+                                    caption=caption
+                                )
+                            except Exception as cap_err:
+                                if caption:
+                                    import html
+                                    logger.warning(f"answer_audio caption failed ({cap_err}), retrying with escaped caption")
+                                    sent_msg = await last_message.answer_audio(
+                                        audio=audio_input,
+                                        title=title,
+                                        performer=performer,
+                                        caption=html.escape(caption)
+                                    )
+                                else:
+                                    raise
                         action_str = f"🎵 [Музыка]: {performer} - {title}"
                         db_response_text = db_response_text + f"\n{action_str}" if db_response_text else action_str
                     except Exception as e:
-                        logger.error(f"Failed to send music audio: {e}")
+                        logger.error(f"Failed to send music audio: {e}", exc_info=True)
+                else:
+                    logger.warning(f"SEND_MUSIC had no valid audio_input: audio_file={audio_file!r}, exists={os.path.exists(audio_file) if audio_file else False}, audio_url={audio_url!r}")
                 bot_msg_to_save = sent_msg
 
             elif call.name == ToolName.SEND_WIDGET.value:

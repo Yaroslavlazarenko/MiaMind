@@ -3,7 +3,15 @@ import random
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 
-from google.genai.types import GenerateContentConfig, Content, Part, Tool, AutomaticFunctionCallingConfig
+from google.genai.types import (
+    GenerateContentConfig,
+    Content,
+    Part,
+    Tool,
+    ToolConfig,
+    FunctionCallingConfig,
+    AutomaticFunctionCallingConfig,
+)
 from pydantic import BaseModel, Field
 
 from core.key_manager import get_key_manager
@@ -55,68 +63,221 @@ class ProactiveService:
 
     async def do_research_cycle(self) -> bool:
         """
-        Execute one research cycle:
-        1. Ask Mia to pick a topic
-        2. Search via Exa MCP
-        3. Summarize and save to world memory
-        Returns True if research was successful.
+        Execute one agentic research cycle:
+        Mia picks a topic, chooses whichever search/web MCP tool(s) she prefers,
+        and summarizes her findings into world memory.
         """
         try:
             cfg = await self._get_settings()
             recent_topics = await self._world_memory.get_recent_topics(15)
             system_instruction = await self._get_system_instruction()
             model = await self._get_model()
-
-            # Step 1: Pick a topic (choosing between saved curiosity notes and spontaneous thoughts)
             queued_topics = await self._db.get_all_queued_research_topics()
-            decision, chosen_queued_id = await self._pick_research_topic(
-                system_instruction, model, recent_topics,
-                cfg.get("research_topics_seed", ""),
-                queued_topics=queued_topics
+
+            result = await self._run_agentic_research(
+                system_instruction=system_instruction,
+                model=model,
+                recent_topics=recent_topics,
+                seed_topics=cfg.get("research_topics_seed", ""),
+                queued_topics=queued_topics,
             )
-
-            if not decision:
-                logger.warning("Proactive research: failed to pick a topic")
+            if not result:
                 return False
 
-            logger.info(f"Proactive research: picked topic '{decision.topic_label}' — query: '{decision.search_query}'")
-
-            # Step 2: Search via MCP (Exa)
-            search_results = await self._execute_exa_search(decision.search_query)
-            if not search_results:
-                logger.warning("Proactive research: Exa search returned no results")
-                return False
-
-            # Step 3: Summarize findings
-            digest = await self._summarize_research(
-                system_instruction, model,
-                decision.topic_label, decision.search_query, search_results
-            )
-            if not digest:
-                logger.warning("Proactive research: failed to summarize results")
-                return False
-
-            # Step 4: Save to world memory
-            # Extract URLs from search results if available
-            source_urls = self._extract_urls(search_results)
+            topic_label, digest, source_urls, chosen_queued_id, used_tools = result
             await self._world_memory.add_entry(
-                topic=decision.topic_label,
+                topic=topic_label,
                 content=digest,
                 source_urls=source_urls,
-                entry_type="research"
+                entry_type="research",
             )
 
-            # If this came from her queued curiosity notes, remove it from the table now!
             if chosen_queued_id:
                 await self._db.delete_queued_research_topic(chosen_queued_id)
                 logger.info(f"Proactive research: removed completed topic {chosen_queued_id} from queue.")
 
-            logger.info(f"Proactive research complete: '{decision.topic_label}' ({len(digest)} chars)")
+            logger.info(
+                f"Proactive research complete: '{topic_label}' ({len(digest)} chars, tools={used_tools})"
+            )
             return True
 
         except Exception as e:
             logger.error(f"Proactive research cycle failed: {e}", exc_info=True)
             return False
+
+    def _get_research_declarations(self, mcp_manager) -> list:
+        """Filter MCP declarations to web search / fetch tools (excluding music, media, resource helpers)."""
+        excluded = (
+            "image", "photo", "reverse_image", "vision", "picture",
+            "music", "audio", "sticker", "list_resources", "read_resource", "list_",
+        )
+        decls = []
+        for decl in getattr(mcp_manager, "mcp_declarations", []) or []:
+            name = (getattr(decl, "name", "") or "").lower()
+            if not name or any(kw in name for kw in excluded):
+                continue
+            decls.append(decl)
+        return decls
+
+    def _parse_research_output(self, raw_text: str) -> Optional[Tuple[str, str, List[str], str]]:
+        import json
+        import re
+        text = (raw_text or "").strip()
+        if not text:
+            return None
+        clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+        # Try JSON object extraction even if wrapped in prose
+        m = re.search(r"\{[\s\S]*\}", clean)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+                if isinstance(data, dict) and data.get("digest"):
+                    topic = str(data.get("topic_label") or "Interesting findings").strip()
+                    digest = str(data.get("digest") or "").strip()
+                    urls = [str(u).strip() for u in (data.get("source_urls") or []) if str(u).strip()]
+                    matched = str(data.get("matched_saved_topic") or "").strip()
+                    return topic, digest, urls, matched
+            except Exception:
+                pass
+        # Fallback: treat raw text as digest
+        first_line = clean.splitlines()[0].strip("#* ").strip()
+        topic = first_line[:60] if len(first_line) <= 60 else " ".join(first_line.split()[:6])
+        return topic or "Web research", clean, self._extract_urls(clean), ""
+
+    async def _run_agentic_research(
+        self,
+        system_instruction: str,
+        model: str,
+        recent_topics: List[str],
+        seed_topics: str,
+        queued_topics: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[Tuple[str, str, List[str], Optional[Any], List[str]]]:
+        """Let the model pick a topic and choose/call MCP web search tools autonomously."""
+        from services.ai_service import get_ai_service
+        ai_service = get_ai_service()
+
+        await ai_service._sync_settings(self._db)
+        await ai_service.mcp_manager.connect()
+        research_decls = self._get_research_declarations(ai_service.mcp_manager)
+        if not research_decls:
+            logger.warning("Proactive research: no MCP web research tools available")
+            return None
+
+        try:
+            from zoneinfo import ZoneInfo
+            odessa_tz = ZoneInfo("Europe/Kyiv")
+        except Exception:
+            odessa_tz = timezone(timedelta(hours=3))
+        time_str = datetime.now(odessa_tz).strftime("%Y-%m-%d %H:%M (%A)")
+        recent_str = ", ".join(recent_topics) if recent_topics else "Nothing yet — this is your first research!"
+
+        saved_topics_section = ""
+        if queued_topics:
+            lines = [
+                f"{i}. Topic: \"{q.get('topic_label')}\" (Query hint: \"{q.get('search_query')}\")"
+                for i, q in enumerate(queued_topics, 1)
+            ]
+            saved_topics_section = (
+                "\n\n--- YOUR SAVED CURIOSITY TOPICS ---\n"
+                + "\n".join(lines)
+                + "\nYou can pick one of these saved topics, OR explore a new spontaneous topic."
+            )
+
+        prompt = (
+            f"Current time: {time_str}\n\n"
+            f"You recently researched these topics (do NOT repeat them):\n{recent_str}\n"
+            f"{saved_topics_section}\n\n"
+        )
+        if seed_topics:
+            prompt += f"Your general interests: {seed_topics}\n\n"
+
+        prompt += (
+            "Pick ONE topic you are genuinely curious about right now, choose whichever web search / fetch tool(s) "
+            "you find best suited for it, actually search for real up-to-date facts (if one tool fails or lacks details, "
+            "you may try another), and then return ONLY a JSON object with:\n"
+            '{"topic_label": "3-6 words label", "digest": "concise factual paragraph (3-5 sentences, in the language of the results if Russian/Ukrainian, else Russian, no filler)", '
+            '"matched_saved_topic": "exact saved topic_label if you chose one from saved topics, else empty string", '
+            '"source_urls": ["https://..."]}'
+        )
+
+        contents: List[Content] = [Content(role="user", parts=[Part(text=prompt)])]
+        tools_arg = [Tool(function_declarations=research_decls)]
+        used_tools: List[str] = []
+        raw_tool_texts: List[str] = []
+        final_text = ""
+        max_turns = 6
+
+        for turn in range(1, max_turns + 1):
+            is_last_turn = turn == max_turns
+            resp = await self._key_manager.generate_content_async(
+                model=model,
+                contents=contents,
+                config=GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.7,
+                    tools=tools_arg,
+                    tool_config=ToolConfig(function_calling_config=FunctionCallingConfig(mode="NONE")) if is_last_turn else None,
+                    automatic_function_calling=AutomaticFunctionCallingConfig(disable=True),
+                ),
+            )
+
+            if not resp.function_calls or is_last_turn:
+                final_text = (resp.text or "").strip()
+                break
+
+            if resp.candidates and resp.candidates[0].content:
+                contents.append(resp.candidates[0].content)
+
+            mcp_calls = [c for c in resp.function_calls if c.name]
+            if not mcp_calls:
+                final_text = (resp.text or "").strip()
+                break
+
+            parts = await ai_service.mcp_manager.process_function_calls(mcp_calls)
+            for c, p in zip(mcp_calls, parts):
+                resp_obj = getattr(getattr(p, "function_response", None), "response", None)
+                if isinstance(resp_obj, dict) and not resp_obj.get("error"):
+                    used_tools.append(c.name)
+                    res_val = resp_obj.get("result")
+                    if res_val:
+                        raw_tool_texts.append(str(res_val))
+                elif isinstance(resp_obj, str) and resp_obj.strip():
+                    used_tools.append(c.name)
+                    raw_tool_texts.append(resp_obj)
+
+            contents.append(Content(role="user", parts=parts))
+
+        if not used_tools:
+            logger.warning("Proactive research: agent did not complete any successful search tool call")
+            return None
+
+        parsed = self._parse_research_output(final_text)
+        if not parsed or not parsed[1]:
+            logger.warning("Proactive research: agent returned empty digest")
+            return None
+
+        topic_label, digest, json_urls, matched_saved = parsed
+
+        # Merge URLs from agent JSON + raw tool outputs (deduped)
+        all_urls: List[str] = []
+        seen = set()
+        for u in json_urls + self._extract_urls("\n".join(raw_tool_texts)):
+            if u and u not in seen:
+                seen.add(u)
+                all_urls.append(u)
+            if len(all_urls) >= 10:
+                break
+
+        chosen_id = None
+        if queued_topics:
+            d_label = (matched_saved or topic_label).lower().strip()
+            for q in queued_topics:
+                q_label = (q.get("topic_label") or "").lower().strip()
+                if q_label and (q_label in d_label or d_label in q_label):
+                    chosen_id = q.get("_id")
+                    break
+
+        return topic_label, digest, all_urls, chosen_id, used_tools
 
     async def _pick_research_topic(self, system_instruction: str, model: str,
                                      recent_topics: List[str], seed_topics: str,
@@ -162,7 +323,7 @@ class ProactiveService:
         )
 
         try:
-            response = self._key_manager.generate_content(
+            response = await self._key_manager.generate_content_async(
                 model=model,
                 contents=[Content(role="user", parts=[Part(text=prompt)])],
                 config=GenerateContentConfig(
@@ -200,9 +361,10 @@ class ProactiveService:
             logger.error(f"Failed to pick research topic: {e}", exc_info=True)
             return None, None
 
-    async def _execute_exa_search(self, query: str) -> Optional[str]:
-        """Execute a search via MCP search tools (Exa / web search)."""
+    async def _execute_web_search(self, query: str) -> Optional[str]:
+        """Execute a search via MCP search tools with ordered fallback (Grok -> Exa -> Gemini -> other)."""
         try:
+            from google.genai.types import FunctionCall
             from services.ai_service import get_ai_service
             ai_service = get_ai_service()
 
@@ -214,78 +376,76 @@ class ProactiveService:
                 logger.warning("Proactive research: No MCP adapters available")
                 return None
 
-            # Filter out image-only search tools (e.g. reverse_image_search, google_images)
-            IMAGE_SEARCH_KEYWORDS = ["image", "photo", "reverse_image", "vision", "picture"]
+            EXCLUDED_KEYWORDS = (
+                "image", "photo", "reverse_image", "vision", "picture",
+                "music", "audio", "sticker", "list_resources", "read_resource", "list_",
+            )
+            candidates: List[str] = []
 
-            search_tool_name = None
-            # 1. Prefer Grok / Exa / dedicated web search tools
-            for tool_name in ai_service.mcp_manager.adapters_map:
-                tn_lower = tool_name.lower()
-                if any(kw in tn_lower for kw in IMAGE_SEARCH_KEYWORDS):
-                    continue
-                if "grok" in tn_lower or "ask_grok" in tn_lower:
-                    search_tool_name = tool_name
-                    break
-                elif "search" in tn_lower and "exa" in tn_lower:
-                    search_tool_name = tool_name
-                    break
-                elif "web_search" in tn_lower:
-                    search_tool_name = tool_name
-                    break
+            def _is_eligible(name: str) -> bool:
+                low = name.lower()
+                return not any(kw in low for kw in EXCLUDED_KEYWORDS)
 
-            # 2. Try any other general web/text search tool
-            if not search_tool_name:
-                for tool_name in ai_service.mcp_manager.adapters_map:
-                    tn_lower = tool_name.lower()
-                    if any(kw in tn_lower for kw in IMAGE_SEARCH_KEYWORDS):
+            # Build ordered candidate list so failures fall back cleanly across search providers
+            for matcher in (
+                lambda low: low == "ask_grok",
+                lambda low: low == "web_search_exa" or ("search" in low and "exa" in low),
+                lambda low: low == "ask_gemini",
+                lambda low: "web_search" in low,
+                lambda low: any(k in low for k in ("search", "tavily", "brave", "duckduckgo")),
+            ):
+                for tool_name in list(ai_service.mcp_manager.adapters_map.keys()):
+                    if tool_name in candidates or not _is_eligible(tool_name):
                         continue
-                    if "search" in tn_lower or "tavily" in tn_lower or "brave" in tn_lower or "duckduckgo" in tn_lower:
-                        search_tool_name = tool_name
-                        break
+                    if matcher(tool_name.lower()):
+                        candidates.append(tool_name)
 
-            if not search_tool_name:
-                logger.warning("Proactive research: No web/text search tool found in MCP adapters (ignoring image-only tools)")
+            if not candidates:
+                logger.warning("Proactive research: No web/text search tool found in MCP adapters")
                 return None
 
-            # Create a mock FunctionCall to use the MCP adapter
-            from google.genai.types import FunctionCall
-            search_args: Dict[str, Any] = {}
-            if "grok" in search_tool_name.lower():
-                search_args["message"] = query
-            elif "exa" in search_tool_name.lower():
-                search_args["query"] = query
-                search_args["numResults"] = 3
-            else:
-                search_args["query"] = query
-            search_call = FunctionCall(
-                name=search_tool_name,
-                args=search_args
-            )
+            for search_tool_name in candidates:
+                search_args: Dict[str, Any] = {}
+                low = search_tool_name.lower()
+                if "grok" in low or "ask_gemini" in low:
+                    search_args["message"] = query
+                elif "exa" in low:
+                    search_args["query"] = query
+                    search_args["numResults"] = 5
+                else:
+                    search_args["query"] = query
 
-            adapter = ai_service.mcp_manager.adapters_map[search_tool_name]
-            parts = await adapter.process_function_calls_as_parts([search_call])
+                search_call = FunctionCall(name=search_tool_name, args=search_args)
+                # Use mcp_manager.process_function_calls so transport drops trigger reconnect + retry
+                parts = await ai_service.mcp_manager.process_function_calls([search_call])
+                if not parts:
+                    continue
 
-            if parts:
-                # Extract text content from the response part
                 part = parts[0]
-                if hasattr(part, 'function_response') and part.function_response:
+                if hasattr(part, "function_response") and part.function_response:
                     response_data = part.function_response.response
                     if isinstance(response_data, dict):
                         if response_data.get("error"):
-                            logger.warning(f"Proactive research: MCP search tool '{search_tool_name}' returned error: {response_data.get('error')}")
-                            return None
+                            logger.warning(
+                                f"Proactive research: MCP tool '{search_tool_name}' failed: {response_data.get('error')}; trying fallback..."
+                            )
+                            continue
                         result = response_data.get("result") or ""
-                        if isinstance(result, str):
+                        if isinstance(result, str) and result.strip():
                             return result
-                        elif isinstance(result, (dict, list)):
+                        if isinstance(result, (dict, list)) and result:
                             import json
                             return json.dumps(result, ensure_ascii=False, indent=2)[:8000]
-                    elif isinstance(response_data, str):
+                    elif isinstance(response_data, str) and response_data.strip():
                         return response_data
+
             return None
         except Exception as e:
             logger.error(f"MCP search failed: {e}", exc_info=True)
             return None
+
+    async def _execute_exa_search(self, query: str) -> Optional[str]:
+        return await self._execute_web_search(query)
 
     async def _summarize_research(self, system_instruction: str, model: str,
                                     topic: str, query: str, raw_results: str) -> Optional[str]:
@@ -299,7 +459,7 @@ class ProactiveService:
             "Do NOT include filler words or meta-commentary — just the facts."
         )
         try:
-            response = self._key_manager.generate_content(
+            response = await self._key_manager.generate_content_async(
                 model=model,
                 contents=[Content(role="user", parts=[Part(text=prompt)])],
                 config=GenerateContentConfig(
@@ -531,7 +691,7 @@ class ProactiveService:
         lock = _get_generation_lock(chat_id)
         async with lock:
             try:
-                response = self._key_manager.generate_content(
+                response = await self._key_manager.generate_content_async(
                     model=model,
                     contents=[Content(role="user", parts=[Part(text=prompt)])],
                     config=GenerateContentConfig(

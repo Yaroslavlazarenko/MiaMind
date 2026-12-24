@@ -8,6 +8,75 @@ from core.config import Config
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_ASPECT_RATIOS = {
+    "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4",
+    "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1",
+}
+
+ASPECT_RATIO_ALIASES = {
+    "square": "1:1",
+    "квадрат": "1:1",
+    "квадратный": "1:1",
+    "квадратное": "1:1",
+    "аватарка": "1:1",
+    "аватар": "1:1",
+    "avatar": "1:1",
+    "vertical": "9:16",
+    "portrait": "9:16",
+    "вертикальный": "9:16",
+    "вертикальное": "9:16",
+    "обои": "9:16",
+    "сторис": "9:16",
+    "story": "9:16",
+    "stories": "9:16",
+    "wallpaper": "9:16",
+    "phone": "9:16",
+    "horizontal": "16:9",
+    "widescreen": "16:9",
+    "wide": "16:9",
+    "landscape": "16:9",
+    "широкий": "16:9",
+    "широкое": "16:9",
+    "горизонтальный": "16:9",
+    "горизонтальное": "16:9",
+    "ultrawide": "21:9",
+    "ультраширокий": "21:9",
+    "баннер": "21:9",
+    "banner": "21:9",
+}
+
+IMAGE_SIZE_ALIASES = {
+    "512": "512",
+    "512px": "512",
+    "0.5k": "512",
+    "1k": "1K",
+    "2k": "2K",
+    "4k": "4K",
+}
+
+
+def _normalize_aspect_ratio(aspect_ratio: Optional[str]) -> Optional[str]:
+    raw = (aspect_ratio or "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    if raw in SUPPORTED_ASPECT_RATIOS:
+        return raw
+    if raw in ASPECT_RATIO_ALIASES:
+        return ASPECT_RATIO_ALIASES[raw]
+    logger.warning(f"Unsupported aspect_ratio='{aspect_ratio}', omitting imageConfig.aspectRatio")
+    return None
+
+
+def _normalize_image_size(image_size: Optional[str]) -> Optional[str]:
+    raw = (image_size or "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    if raw in IMAGE_SIZE_ALIASES:
+        return IMAGE_SIZE_ALIASES[raw]
+    logger.warning(f"Unsupported image_size='{image_size}', omitting imageConfig.imageSize")
+    return None
+
+
 class ImageGenerationService:
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
@@ -16,35 +85,27 @@ class ImageGenerationService:
         self.model_name = "gemini-image"
 
     async def generate_image(
-        self, 
-        prompt: str, 
+        self,
+        prompt: str,
         reference_bytes: Optional[bytes | list[bytes]] = None,
-        aspect_ratio: str = "auto"
+        aspect_ratio: str = "auto",
+        image_size: str = "auto",
     ) -> bytes:
         """Generate image using Google gemini-3.1-flash-image via internal proxy.
-        Supports text-to-image, image-to-image (with reference photo), and exact aspect ratios.
+        Supports text-to-image, image-to-image (with reference photo), exact aspect ratios, and resolution tiers.
         """
         clean_prompt = prompt.strip()
         if not clean_prompt:
             raise ValueError("Prompt cannot be empty for image generation.")
 
-        # Inject framing guidance for exact pixel resolution output
-        ar_lower = (aspect_ratio or "auto").lower().strip()
-        prefix = ""
-        if ar_lower in ("1:1", "square", "квадрат", "аватарка", "аватар"):
-            if "1:1" not in clean_prompt and "square" not in clean_prompt.lower():
-                prefix = "Square 1:1 aspect ratio format, 1024x1024 resolution. "
-        elif ar_lower in ("9:16", "vertical", "вертикальный", "вертикальное", "обои", "сторис", "story", "stories", "wallpaper", "phone"):
-            if "9:16" not in clean_prompt and "vertical" not in clean_prompt.lower():
-                prefix = "Vertical 9:16 portrait format, tall smartphone wallpaper aspect ratio. "
-        elif ar_lower in ("16:9", "horizontal", "widescreen", "широкий", "горизонтальный", "горизонтальное", "wide", "landscape"):
-            if "16:9" not in clean_prompt and "widescreen" not in clean_prompt.lower():
-                prefix = "Wide landscape 16:9 cinematic widescreen format aspect ratio. "
-        elif ar_lower in ("4:3", "3:4"):
-            if ar_lower not in clean_prompt:
-                prefix = f"{ar_lower} aspect ratio format. "
+        resolved_ar = _normalize_aspect_ratio(aspect_ratio)
+        resolved_size = _normalize_image_size(image_size)
 
-        final_prompt = prefix + clean_prompt
+        image_config: dict[str, str] = {}
+        if resolved_ar:
+            image_config["aspectRatio"] = resolved_ar
+        if resolved_size:
+            image_config["imageSize"] = resolved_size
 
         url = f"{self.base_url}/v1beta/models/{self.model_name}:generateContent"
         headers = {
@@ -64,14 +125,21 @@ class ImageGenerationService:
                         "data": ref_b64
                     }
                 })
-            logger.info(f"Generating Image-to-Image with {len(ref_list)} reference image(s) [AR={ar_lower}]: {final_prompt[:60]}...")
+            logger.info(
+                f"Generating Image-to-Image with {len(ref_list)} reference image(s) "
+                f"[imageConfig={image_config or 'default'}]: {clean_prompt[:60]}..."
+            )
         else:
-            logger.info(f"Generating Text-to-Image [AR={ar_lower}]: {final_prompt[:60]}...")
+            logger.info(
+                f"Generating Text-to-Image [imageConfig={image_config or 'default'}]: {clean_prompt[:60]}..."
+            )
 
-        parts.append({"text": final_prompt})
-        body = {"contents": [{"parts": parts}]}
+        parts.append({"text": clean_prompt})
+        body: dict = {"contents": [{"parts": parts}]}
+        if image_config:
+            body["generationConfig"] = {"imageConfig": image_config}
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(url, json=body, headers=headers)
             if resp.status_code != 200:
                 error_msg = f"Image generation failed with status {resp.status_code}: {resp.text[:300]}"

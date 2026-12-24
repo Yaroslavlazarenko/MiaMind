@@ -60,10 +60,12 @@ class GatekeeperService:
     def _format_history(self, history: List[Dict[str, Any]]) -> str:
         # Keep it lightweight for the gatekeeper
         context_str = ""
-        for msg in history[-10:]:  # Only need the last few messages for context
+        for msg in history[-12:]:  # Only need the last few messages for context
             role = msg.get("role", "unknown")
+            ts = msg.get("timestamp")
             text = msg.get("text", "")
-            context_str += f"{role}: {text}\n"
+            ts_prefix = f"[{ts}] " if ts else ""
+            context_str += f"{role}: {ts_prefix}{text}\n"
         return context_str
 
     async def decide(self, text: str, chat_context: ChatContext) -> GatekeeperAction:
@@ -97,7 +99,7 @@ class GatekeeperService:
             
             while turn < max_turns:
                 turn += 1
-                response = self.key_manager.generate_content(
+                response = await self.key_manager.generate_content_async(
                     model=self.current_gatekeeper_model,
                     contents=current_contents,
                     config=GenerateContentConfig(
@@ -184,7 +186,7 @@ class GatekeeperService:
                 
             # Final generation round enforcing JSON schema ONLY if tools were called
             if had_function_calls:
-                response = self.key_manager.generate_content(
+                response = await self.key_manager.generate_content_async(
                     model=self.current_gatekeeper_model,
                     contents=current_contents,
                     config=GenerateContentConfig(
@@ -269,7 +271,7 @@ class GatekeeperService:
                 f"Text:\n{raw_text}"
             )
 
-            response = self.key_manager.generate_content(
+            response = await self.key_manager.generate_content_async(
                 model=self.current_gatekeeper_model,
                 contents=prompt,
                 config=GenerateContentConfig(
@@ -306,7 +308,7 @@ class GatekeeperService:
                 f"Conversation:\n{history_text}"
             )
 
-            response = self.key_manager.generate_content(
+            response = await self.key_manager.generate_content_async(
                 model=self.current_gatekeeper_model,
                 contents=prompt,
                 config=GenerateContentConfig(
@@ -359,7 +361,7 @@ class GatekeeperService:
                 "- Be conservative — when in doubt, mark has_contradiction as false."
             )
 
-            response = self.key_manager.generate_content(
+            response = await self.key_manager.generate_content_async(
                 model=self.current_gatekeeper_model,
                 contents=prompt,
                 config=GenerateContentConfig(

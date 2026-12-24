@@ -37,3 +37,4 @@ class ToolName(str, Enum):
     QUEUE_RESEARCH_TOPIC = "queue_research_topic"
     SEND_WIDGET = "send_widget"
     EDIT_WIDGET = "edit_widget"
+    WATCH_TIKTOK = "watch_tiktok"

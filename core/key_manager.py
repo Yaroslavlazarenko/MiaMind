@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import threading
 import time
@@ -199,6 +200,10 @@ class GeminiKeyManager:
                 raise last_exc
 
         raise last_exc  # all keys exhausted
+
+    async def generate_content_async(self, model: str, contents, config: GenerateContentConfig):
+        """Async non-blocking wrapper so long LLM calls never freeze the aiogram event loop."""
+        return await asyncio.to_thread(self.generate_content, model, contents, config)
 
 
 # ---------------------------------------------------------------------------

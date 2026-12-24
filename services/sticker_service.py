@@ -145,7 +145,7 @@ class StickerService:
             settings = await db.get_system_settings()
             model_name = settings.get("gemini_api_model") or Config().gemini_api_model
 
-            response = key_manager.generate_content(
+            response = await key_manager.generate_content_async(
                 model=model_name,
                 contents=[prompt_text, Part.from_bytes(data=img_data, mime_type=mime_type)],
                 config=GenerateContentConfig(temperature=0.2)
@@ -193,7 +193,7 @@ class StickerService:
                 settings = await db.get_system_settings()
                 model_name = settings.get("gemini_api_model") or model_name
 
-            response = key_manager.generate_content(
+            response = await key_manager.generate_content_async(
                 model=model_name,
                 contents=[prompt_text, Part.from_bytes(data=img_data, mime_type="video/mp4")],
                 config=GenerateContentConfig(temperature=0.2)
@@ -240,7 +240,7 @@ class StickerService:
             settings = await db.get_system_settings()
             model_name = settings.get("gemini_api_model") or Config().gemini_api_model
 
-            response = key_manager.generate_content(
+            response = await key_manager.generate_content_async(
                 model=model_name,
                 contents=contents,
                 config=GenerateContentConfig(

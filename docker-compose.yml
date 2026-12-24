@@ -16,13 +16,37 @@ services:
       - ADMIN_PORT=${ADMIN_PORT:-8081}
     ports:
       - "${ADMIN_PORT:-8081}:${ADMIN_PORT:-8081}"
-    depends_on:
-      - mongodb
     volumes:
       - ./core:/app/core
       - ./services:/app/services
       - ./bot:/app/bot
       - gemini_shared_media:/tmp/gemini_media
+    depends_on:
+      - mongodb
+      - music-mcp
+    restart: unless-stopped
+
+  music-mcp:
+    build: .
+    command: ["python", "music_mcp_server.py"]
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_BASE_URL=${GEMINI_BASE_URL}
+      - GEMINI_WEB_API_KEY=${GEMINI_WEB_API_KEY}
+      - GEMINI_WEB_CHAT_URL=https://gemini-web-proxy.ainetwork.qzz.io/v1/chat/completions
+      - MUSIC_MEDIA_DIR=/tmp/gemini_media
+      - MUSIC_MCP_PORT=8012
+      - MUSIC_MCP_PUBLIC_URL=http://music-mcp:8012
+    ports:
+      - "127.0.0.1:8012:8012"
+    volumes:
+      - ./music_mcp_server.py:/app/music_mcp_server.py
+      - gemini_shared_media:/tmp/gemini_media
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client; c = http.client.HTTPConnection('localhost', 8012); c.request('GET', '/health'); r = c.getresponse(); exit(0 if r.status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   mongodb:

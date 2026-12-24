@@ -23,7 +23,17 @@ class ChatContext:
         """Check if the context allows responding to a specific message type (e.g., 'text', 'voice')."""
         return self.settings.get(f"responds_to_{msg_type}", True)
 
-    async def add_message(self, role: str, text: str, message_id: int, timestamp: str = None, reactions: list = None, pending: bool = False):
+    async def add_message(
+        self,
+        role: str,
+        text: str,
+        message_id: int,
+        timestamp: str = None,
+        reactions: list = None,
+        pending: bool = False,
+        media_type: str = None,
+        file_id: str = None,
+    ):
         """Add a message to the history and permanent log.
 
         If pending=True, the message is saved to DB immediately (crash-safe),
@@ -35,6 +45,10 @@ class ChatContext:
             msg["timestamp"] = timestamp
         if reactions:
             msg["reactions"] = reactions
+        if media_type:
+            msg["media_type"] = media_type
+        if file_id:
+            msg["file_id"] = file_id
         if pending:
             msg["pending"] = True
 
@@ -47,6 +61,10 @@ class ChatContext:
             "date": datetime.utcnow(),
             "timestamp_str": timestamp
         }
+        if media_type:
+            perm_msg["media_type"] = media_type
+        if file_id:
+            perm_msg["file_id"] = file_id
         await self._db.messages.insert_one(perm_msg)
 
         # Strip the pending flag before writing to DB — it's only for in-memory use
@@ -904,6 +922,13 @@ class DatabaseManager:
             update_doc["$set"]["status"] = "completed"
 
         await self.scheduled_tasks.update_one({"_id": task_id}, update_doc)
+
+    async def get_recent_messages(self, chat_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        """Retrieve the most recent messages for a chat in chronological order."""
+        cursor = self.messages.find({"chat_id": chat_id}).sort("_id", -1).limit(limit)
+        docs = await cursor.to_list(length=limit)
+        docs.reverse()
+        return docs
 
     async def get_chat_context(self, chat_id: int) -> Optional[ChatContext]:
         """Resolve a unified ChatContext instance for either a group or a private user."""

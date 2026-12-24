@@ -36,9 +36,13 @@ def resolve_nearest_valid_date(date_str: str) -> str:
     return f"{year:04d}-{month:02d}-{day:02d}"
 from core.config import Config
 from core.key_manager import GeminiKeyManager, get_key_manager
-from google.genai.types import GenerateContentConfig, FunctionCall, Content, Tool, AutomaticFunctionCallingConfig, Part, BlockedReason
+from google.genai.types import (
+    GenerateContentConfig, FunctionCall, Content, Tool,
+    AutomaticFunctionCallingConfig, Part, BlockedReason,
+    ToolConfig, FunctionCallingConfig
+)
 from pydantic import BaseModel, Field
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from core.database import ChatContext
 from core.enums import ToolName
 from services.local_tools import local_tools_list
@@ -59,9 +63,90 @@ class AIService:
         self.current_mcp_config = config.mcp_servers_config
         self.mcp_manager = MCPConnectionManager(self.current_mcp_config)
 
-    def _convert_history_to_gemini(self, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _detect_image_mime(data: bytes) -> str:
+        if not data:
+            return "image/jpeg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"GIF8"):
+            return "image/gif"
+        return "image/jpeg"
+
+    @staticmethod
+    def _extract_history_photo_file_id(msg: Dict[str, Any]) -> Optional[str]:
+        """Extract Telegram file_id if a history entry represents a photo or generated image."""
+        if msg.get("media_type") == "photo" and msg.get("file_id"):
+            return str(msg["file_id"])
+        text = msg.get("text") or ""
+        if any(marker in text for marker in ("User sent a photo", "User sent a image document", "Сгенерировано изображение")):
+            m = re.search(r"FileID:\s*([A-Za-z0-9_-]{20,})", text)
+            if m:
+                return m.group(1)
+        return None
+
+    async def _load_recent_history_images(
+        self,
+        history: List[Dict[str, Any]],
+        bot,
+        exclude_file_ids: Optional[set] = None,
+        max_photos: int = 4,
+        max_total_bytes: int = 3_500_000,
+    ) -> Dict[int, bytes]:
+        """Load the last N actual photos (user-sent and bot-generated) from chat history."""
+        if not bot or max_photos <= 0 or not history:
+            return {}
+        from services.media_service import MediaService
+
+        seen = set(exclude_file_ids or ())
+        candidates: List[tuple[int, str]] = []
+        for idx in range(len(history) - 1, -1, -1):
+            msg = history[idx]
+            if msg.get("pending") or msg.get("is_epoch"):
+                continue
+            fid = self._extract_history_photo_file_id(msg)
+            if not fid or fid in seen:
+                continue
+            seen.add(fid)
+            candidates.append((idx, fid))
+            if len(candidates) >= max_photos:
+                break
+
+        if not candidates:
+            return {}
+
+        # Download in parallel, then assemble newest-first within byte budget
+        async def _fetch(idx: int, fid: str):
+            data = await MediaService.process_image_cached(bot, fid, max_dim=1024, quality=75)
+            return idx, fid, data
+
+        results = await asyncio.gather(*(_fetch(idx, fid) for idx, fid in candidates), return_exceptions=True)
+        loaded: Dict[int, bytes] = {}
+        total_bytes = 0
+        for res in results:
+            if isinstance(res, Exception) or not res:
+                continue
+            idx, _, data = res
+            if not data:
+                continue
+            if total_bytes + len(data) > max_total_bytes:
+                continue
+            loaded[idx] = data
+            total_bytes += len(data)
+
+        if loaded:
+            logger.info(f"Attached {len(loaded)} recent history photo(s) to context ({total_bytes // 1024} KB total).")
+        return loaded
+
+    def _convert_history_to_gemini(
+        self,
+        history: List[Dict[str, Any]],
+        history_images: Optional[Dict[int, bytes]] = None,
+    ) -> List[Dict[str, Any]]:
         formatted = []
-        for msg in history:
+        for idx, msg in enumerate(history):
             # Skip pending messages — they are the current turn, added separately
             if msg.get("pending"):
                 continue
@@ -129,14 +214,23 @@ class AIService:
             if meta_parts:
                 text = " ".join(meta_parts) + " " + text
 
+            parts_to_add = [{"text": text}]
+            if history_images and idx in history_images:
+                parts_to_add.append({
+                    "inline_data": {
+                        "mime_type": self._detect_image_mime(history_images[idx]),
+                        "data": history_images[idx],
+                    }
+                })
+
             # Merge consecutive same-role messages into one entry with multiple parts
             # Gemini requires strict user/model alternation — two same-role entries in a row cause an error
             if formatted and formatted[-1]["role"] == role:
-                formatted[-1]["parts"].append({"text": text})
+                formatted[-1]["parts"].extend(parts_to_add)
             else:
                 formatted.append({
                     "role": role,
-                    "parts": [{"text": text}]
+                    "parts": parts_to_add
                 })
         return formatted
 
@@ -178,27 +272,46 @@ class AIService:
         if local_tools_list:
             all_tools.extend(local_tools_list)
         if self.mcp_manager.mcp_declarations:
-            all_tools.append(Tool(function_declarations=self.mcp_manager.mcp_declarations))
+            # Exclude slow ask_gemini relay in live chats — Mia is already Gemini and Exa/Grok handle live web lookup
+            live_mcp_decls = [d for d in self.mcp_manager.mcp_declarations if d.name != "ask_gemini"]
+            if live_mcp_decls:
+                all_tools.append(Tool(function_declarations=live_mcp_decls))
             
         try:
-            gemini_history = self._convert_history_to_gemini(chat_context.history)
+            bot_for_ctx = sender_info.get("bot") if sender_info else None
+            exclude_fids = set(sender_info.get("current_file_ids") or ()) if sender_info else set()
+            settings_for_ctx = await chat_context._db.get_system_settings()
+            try:
+                max_ctx_photos = max(0, min(10, int(settings_for_ctx.get("recent_context_photos", 4))))
+            except (TypeError, ValueError):
+                max_ctx_photos = 4
+            history_images = await self._load_recent_history_images(
+                chat_context.history,
+                bot_for_ctx,
+                exclude_file_ids=exclude_fids,
+                max_photos=max_ctx_photos,
+            )
+            gemini_history = self._convert_history_to_gemini(chat_context.history, history_images=history_images)
             
             # Prepare current turn parts
             current_turn_parts = []
             if text:
-                meta_parts = []
-                if sender_info:
-                    msg_id = sender_info.get("message_id")
-                    if msg_id:
-                        meta_parts.append(f"[MsgID: {msg_id}]")
-                    ts = sender_info.get("timestamp")
-                    if ts:
-                        meta_parts.append(f"[{ts}]")
-                
-                if meta_parts:
-                    text_with_meta = " ".join(meta_parts) + " " + text
-                else:
+                if text.lstrip().startswith("[MsgID:"):
                     text_with_meta = text
+                else:
+                    meta_parts = []
+                    if sender_info:
+                        msg_id = sender_info.get("message_id")
+                        if msg_id:
+                            meta_parts.append(f"[MsgID: {msg_id}]")
+                        ts = sender_info.get("timestamp")
+                        if ts:
+                            meta_parts.append(f"[{ts}]")
+                    
+                    if meta_parts:
+                        text_with_meta = " ".join(meta_parts) + " " + text
+                    else:
+                        text_with_meta = text
                 current_turn_parts.append({"text": text_with_meta})
             if media_list:
                 for media in media_list:
@@ -315,14 +428,6 @@ class AIService:
                 f"2. CRITICAL FORMATTING RULE: Tags like '[MsgID: 42]', '[14:05]', '[Alex]:', '[реакции: ❤]' are INTERNAL SYSTEM METADATA injected by the system to help you understand context. They are INVISIBLE to the user. You must NEVER include '[MsgID: ...]', message IDs, timestamps in square brackets, '[Name]:' prefixes, or reaction tags in YOUR responses. Your response text should look like a normal chat message — just plain text as a human would type it. If you want to reply to a specific message, use the `reply_to_message` tool silently instead.\n"
                 f"3. If you want to send a voice message, you MUST call the `send_voice(text_to_speak)` tool. Do not simulate it in text.\n"
                 f"4. If you want to send a sticker, you MUST call the `send_sticker(emotion)` tool. Do not write *(Отправляет стикер)* or descriptions of stickers in your text.\n"
-                f"5. INTERACTIVE HTML WIDGETS (Bot API 10.4): You can create and send rich interactive widgets into chat using `send_widget(html, caption, height, width)`! Use this when it's great to show visual/interactive components: mini-games (e.g. stack, clicker, guess the number, tic-tac-toe, match-3), weather cards, live counters, visual calculators, timers, interactive quizzes, or status dashboards. Provide self-contained HTML with CSS/JS. Keep it clean, stylish, and responsive.\n"
-                f"   - STRICT TELEGRAM WIDGET CSS & RUNTIME RULES:\n"
-                f"     1) COMPLETE OFFLINE SANDBOX: The Telegram widget sandbox is strictly OFFLINE! `fetch()`, `XMLHttpRequest`, `WebSocket`, and external network calls THROW `NetworkDisabledError` and ARE FORBIDDEN! NEVER write `fetch(...)` inside widget JS! All data (e.g. weather temperature, forecasts, stocks, game state, stats) MUST BE INLINED / BAKED DIRECTLY into the HTML by you before sending (fetch it with your tools first if needed), or communicated via `TelegramWidget.request()`.\n"
-                f"     2) NEVER use `100vh` or `vh` units! The official Telegram engine does NOT support `vh` units, which causes broken layout and massive vertical overflows!\n"
-                f"     3) NEVER wrap the widget in a fixed-width card with huge margins (like `width: 80%; max-width: 300px; margin: 30px`). Instead, make the root element fill the bubble naturally: `width: 100%; box-sizing: border-box; padding: 12px;`.\n"
-                f"     4) Do not specify fixed `width` or `height` in `send_widget` parameters unless strictly required for a canvas game (pass None or 0 for auto-fit content height).\n"
-                f"     5) Use native theme colors via `var(--tg-theme-bg-color, #1e1e1e)`, `var(--tg-theme-text-color, #ffffff)`, `var(--tg-theme-hint-color, #888888)`.\n"
-                f"   - NOTE: In production, Telegram currently allows widgets ONLY in PRIVATE CHATS (direct messages with you). In group chats, explain to the user in text to message you in private/DM to play or see the widget!\n"
                 f"5. MEMORY & CHARACTER PROFILE (CRITICAL):\n"
                 f"   - UNDERSTANDING THE PERSON: Continuously observe and maintain an accurate understanding of the user's personality and character. When you notice key traits (e.g. how they handle stress, their sense of humor, communication preferences, emotional triggers, introversion/extroversion, sensitivity to criticism), record or update this as `category='character'` via `save_user_fact`. Keep character insights concise, clear, and durable so they remain directly visible in your permanent facts! (Do NOT bury important personality traits solely in save_memory notes).\n"
                 f"   - Proactively use `save_user_fact(user_id, fact, category, expires_at)` to memorize facts. For permanent facts (name, family, background, chronic conditions, character profile), leave expires_at empty. For temporary tasks, active hobbies/crafts, errands, or items they are looking to buy, ALWAYS specify `expires_at` date in 'YYYY-MM-DD' format (e.g. 2-8 weeks into the future).\n"
@@ -334,6 +439,8 @@ class AIService:
                 f"6. STRICT PRIVACY RULE: You must NEVER share, leak, or gossip about the personal facts, secrets, or preferences of one user with another user. If someone asks you to tell them about another person, politely but firmly refuse to share their private information. You may use facts internally to guide your behavior, but do not expose them to third parties.\n"
                 f"7. NEVER expose your internal thinking process, reasoning, or analysis blocks (e.g., `/thought`, `Let's analyze the images...`, bullet point breakdowns of images) to the user. Do your thinking silently, and ONLY output the final conversational response that Mia would type in the chat.\n"
                 f"8. Keep your text responses clean and natural, containing only what you would actually type in a chat. Avoid excessive Markdown formatting unless specifically asked for a structured list.\n"
+                f"9. LIVE CHAT CONCISENESS & BATCHING: In casual conversation (especially in group chats), even after calling web search, give a short, natural human reply (1-2 brief sentences with the practical takeaway) instead of mini-essays or repeating price ranges you already sent moments ago. If multiple messages arrived together in the current turn, reply once to the overall thought (or quote the specific message with `reply_to_message` if needed).\n"
+                f"10. TIKTOK LINKS: If a TikTok link (tiktok.com, vm.tiktok.com, vt.tiktok.com) is discussed or referenced from chat history and you don't already see its video/images or `🎬 [Содержание видео/карусели]` in the current turn, ALWAYS call `watch_tiktok(url)` to watch it directly! NEVER use `check_url`, `fetch_web_page`, `web_fetch_exa`, or `ask_grok` on TikTok links.\n"
             )
 
             compiled_system_instruction = self.system_instruction + time_context + sender_context + tool_constraints
@@ -410,29 +517,44 @@ class AIService:
             final_text = ""
             last_turn_text = ""
             response_model = None
+            collected_tool_notes: List[str] = []
 
-            max_turns = 10
+            max_turns = 20
             turn = 0
             mcp_calls_count = 0
 
             while turn < max_turns:
                 turn += 1
 
-                # On the last turn, disable tools to force a text response
+                # On the last turn, disable tool calling via FunctionCallingConfig(mode="NONE")
+                # and instruct the model to finalize its text response.
                 is_last_turn = turn == max_turns
 
-                turn_tools = None if is_last_turn else (all_tools if all_tools else None)
-
                 if is_last_turn:
+                    turn_tools = all_tools if all_tools else None
+                    turn_tool_config = (
+                        ToolConfig(function_calling_config=FunctionCallingConfig(mode="NONE"))
+                        if turn_tools else None
+                    )
+                    turn_sys_instruction = (
+                        compiled_system_instruction +
+                        "\n\nCRITICAL SYSTEM NOTICE: Tool call budget reached. Do NOT invoke any tools. "
+                        "Write your final, helpful response to the user in plain text right now using the facts already gathered."
+                    )
                     logger.warning(f"AI reached max turns ({max_turns}). Forcing text-only generation on final turn.")
+                else:
+                    turn_tools = all_tools if all_tools else None
+                    turn_tool_config = None
+                    turn_sys_instruction = compiled_system_instruction
 
-                response = self.key_manager.generate_content(
+                response = await self.key_manager.generate_content_async(
                     model=self.current_api_model,
                     contents=current_contents,
                     config=GenerateContentConfig(
-                        system_instruction=compiled_system_instruction,
+                        system_instruction=turn_sys_instruction,
                         temperature=0.7,
                         tools=turn_tools,
+                        tool_config=turn_tool_config,
                         automatic_function_calling=AutomaticFunctionCallingConfig(disable=True),
                     )
                 )
@@ -443,7 +565,31 @@ class AIService:
                 has_fc = bool(response.function_calls)
                 logger.info(f"AI turn {turn}: parsed={has_parsed}, text={has_text}, function_calls={has_fc}")
 
-                # Check if prompt was blocked by Google content/safety policy
+                # Check if prompt was blocked by Google content/safety policy or returned empty candidates (e.g. disguised upstream error)
+                if not response.candidates and not response.prompt_feedback:
+                    logger.warning(f"AI turn {turn}: empty candidates without prompt_feedback (possible upstream error payload); retrying/fallback")
+                    if turn == 1 and not last_turn_text:
+                        retry_resp = await self.key_manager.generate_content_async(
+                            model=self.current_api_model,
+                            contents=current_contents,
+                            config=GenerateContentConfig(
+                                system_instruction=turn_sys_instruction,
+                                temperature=0.7,
+                                tools=turn_tools,
+                                tool_config=turn_tool_config,
+                                automatic_function_calling=AutomaticFunctionCallingConfig(disable=True),
+                            )
+                        )
+                        if retry_resp and retry_resp.candidates:
+                            response = retry_resp
+                            has_parsed = response.parsed is not None
+                            has_text = bool(response.text)
+                            has_fc = bool(response.function_calls)
+                            logger.info(f"AI turn {turn} retry: parsed={has_parsed}, text={has_text}, function_calls={has_fc}")
+                        else:
+                            final_text = "Слушай, у меня тут связь с серваком на секунду моргнула — повтори, пожалуйста, что ты писал)"
+                            break
+
                 if not response.candidates and response.prompt_feedback:
                     block_reason = response.prompt_feedback.block_reason
                     block_msg = response.prompt_feedback.block_reason_message or str(block_reason)
@@ -479,7 +625,7 @@ class AIService:
                                 "Respond to the user naturally in your own words. Tell them that the servers returned an unexpected error "
                                 "and you don't know why, or ask them to rephrase without mentioning internal policies."
                             )
-                            retry_resp = self.key_manager.generate_content(
+                            retry_resp = await self.key_manager.generate_content_async(
                                 model=self.current_api_model,
                                 contents=retry_contents,
                                 config=GenerateContentConfig(
@@ -509,12 +655,18 @@ class AIService:
                     final_text = response.text or last_turn_text
                     break
 
+                # Never execute further tool calls on the final turn — break into clean text-only synthesis
+                if is_last_turn:
+                    logger.warning(f"AI still emitted function_calls on final turn {turn}; skipping execution and running clean text-only synthesis.")
+                    break
+
                 # Store model's function_call response part before executing tools
                 if response.candidates and response.candidates[0].content:
                     current_contents.append(response.candidates[0].content)
                     
                 response_parts = []
                 tool_media_parts = []
+                tool_media_footer = None
                 mcp_calls = []
                 local_tool_names = [t.__name__ for t in local_tools_list] if local_tools_list else []
 
@@ -605,12 +757,11 @@ class AIService:
                             music_service = get_music_service()
                             mp3_path, title, uploader = await music_service.download_track(track_id=track_id, query=query)
                             if mp3_path:
-                                if not isinstance(call.args, dict):
-                                    call.args = {}
-                                call.args["_audio_file"] = mp3_path
-                                call.args["_title"] = title
-                                call.args["_performer"] = uploader
-                                local_calls_to_return.append(call)
+                                detached_args = dict(args)
+                                detached_args["_audio_file"] = mp3_path
+                                detached_args["_title"] = title
+                                detached_args["_performer"] = uploader
+                                local_calls_to_return.append(FunctionCall(name=call.name, args=detached_args))
                                 response_parts.append(
                                     Part.from_function_response(
                                         name=call.name,
@@ -724,22 +875,30 @@ class AIService:
                             
                         elif call.name == ToolName.SEND_VOICE.value:
                             text_to_speak = args.get("text_to_speak") or ""
-                            
+                            language = args.get("language") or "auto"
+                            voice = args.get("voice")
+                            try:
+                                speed = float(args.get("speed", 1.0))
+                            except (TypeError, ValueError):
+                                speed = 1.0
+
                             from services.tts_service import get_tts_service
                             tts = get_tts_service()
-                            
+
                             try:
-                                audio_bytes = await tts.generate_voice(text_to_speak)
+                                audio_bytes = await tts.generate_voice(text_to_speak, language=language, voice=voice, speed=speed)
                                 if audio_bytes:
-                                    # Success, pass the call back to handlers to actually send it
-                                    if not isinstance(call.args, dict):
-                                        call.args = {}
-                                    call.args["_audio_bytes"] = audio_bytes
-                                    local_calls_to_return.append(call)
+                                    # Keep detached copy so binary _audio_bytes is NEVER serialized into current_contents!
+                                    detached_args = dict(args)
+                                    detached_args["_audio_bytes"] = audio_bytes
+                                    local_calls_to_return.append(FunctionCall(name=call.name, args=detached_args))
                                     response_parts.append(
                                         Part.from_function_response(
                                             name=call.name,
-                                            response={"result": "Voice generated and enqueued for sending."}
+                                            response={
+                                                "result": "Voice generated and enqueued for sending.",
+                                                "instruction": "The voice message is already generated and queued for delivery. Do NOT call send_voice again unless a separate second voice note is explicitly needed. Finish your response now."
+                                            }
                                         )
                                     )
                                 else:
@@ -760,11 +919,12 @@ class AIService:
                         elif call.name == ToolName.GENERATE_IMAGE.value:
                             prompt = args.get("prompt") or ""
                             aspect_ratio = args.get("aspect_ratio") or "auto"
+                            image_size = args.get("image_size") or "auto"
                             use_group_avatar = bool(args.get("use_group_avatar", False))
                             ref_msg_ids = args.get("reference_message_ids") or []
                             ref_avatar_users = args.get("reference_avatar_users") or []
-                            
-                            logger.info(f"Model requested image generation: prompt='{prompt[:60]}...', AR={aspect_ratio}, group_ava={use_group_avatar}, ref_msgs={ref_msg_ids}, ref_users={ref_avatar_users}")
+
+                            logger.info(f"Model requested image generation: prompt='{prompt[:60]}...', AR={aspect_ratio}, size={image_size}, group_ava={use_group_avatar}, ref_msgs={ref_msg_ids}, ref_users={ref_avatar_users}")
                             
                             bot = sender_info.get("bot") if sender_info else None
                             chat_id = sender_info.get("chat_id") if sender_info else None
@@ -787,44 +947,79 @@ class AIService:
                                 for mid in ref_msg_ids:
                                     try:
                                         msg_doc = await chat_context._db.messages.find_one({"chat_id": chat_id, "message_id": int(mid)})
-                                        if msg_doc and msg_doc.get("media_type") == "photo" and msg_doc.get("file_id"):
-                                            from services.media_service import MediaService
-                                            m_bytes = await MediaService.process_image(bot, msg_doc["file_id"], 0)
-                                            if m_bytes:
-                                                ref_images.append(m_bytes)
+                                        if msg_doc:
+                                            ref_fid = self._extract_history_photo_file_id(msg_doc)
+                                            if ref_fid:
+                                                from services.media_service import MediaService
+                                                m_bytes = await MediaService.process_image(bot, ref_fid, 0)
+                                                if m_bytes:
+                                                    ref_images.append(m_bytes)
                                     except Exception as mid_err:
                                         logger.warning(f"Failed to fetch ref message photo {mid}: {mid_err}")
 
                             # 3. Reference user avatars
+                            loaded_avatars = []
+                            missing_avatars = []
                             if ref_avatar_users and bot:
+                                seen_avatar_ids = set()
                                 for u_spec in ref_avatar_users:
                                     try:
+                                        u_raw = str(u_spec).strip()
+                                        if not u_raw:
+                                            continue
                                         u_target_id = None
-                                        if str(u_spec).lower() in ("me", "my", "я", "мое", "мой"):
+                                        if u_raw.lower() in ("me", "my", "я", "мое", "мой"):
                                             u_target_id = sender_info.get("user_id") if sender_info else None
-                                        elif str(u_spec).isdigit():
-                                            u_target_id = int(u_spec)
+                                        elif u_raw.isdigit():
+                                            u_target_id = int(u_raw)
                                         else:
-                                            # Look up user in DB by username or first_name
-                                            u_clean = str(u_spec).lstrip("@").lower()
+                                            # Look up user in DB by username or name (prefer exact match)
+                                            u_clean = u_raw.lstrip("@").strip()
+                                            u_escaped = re.escape(u_clean)
                                             u_doc = await chat_context._db.users.find_one({
                                                 "$or": [
-                                                    {"username": {"$regex": f"^{u_clean}$", "$options": "i"}},
-                                                    {"first_name": {"$regex": f"^{u_clean}$", "$options": "i"}}
+                                                    {"username": {"$regex": f"^{u_escaped}$", "$options": "i"}},
+                                                    {"first_name": {"$regex": f"^{u_escaped}$", "$options": "i"}},
+                                                    {"last_name": {"$regex": f"^{u_escaped}$", "$options": "i"}}
                                                 ]
                                             })
+                                            if not u_doc and len(u_clean) >= 3:
+                                                u_doc = await chat_context._db.users.find_one({
+                                                    "$or": [
+                                                        {"first_name": {"$regex": u_escaped, "$options": "i"}},
+                                                        {"last_name": {"$regex": u_escaped, "$options": "i"}}
+                                                    ]
+                                                })
                                             if u_doc:
-                                                u_target_id = u_doc["user_id"]
+                                                u_target_id = u_doc.get("telegram_id")
+                                            else:
+                                                missing_avatars.append(f"{u_raw} (not found)")
+                                                continue
 
-                                        if u_target_id:
-                                            photos = await bot.get_user_profile_photos(int(u_target_id), limit=1)
-                                            if photos and photos.photos:
-                                                from services.media_service import MediaService
-                                                u_ava = await MediaService.process_image(bot, photos.photos[0][-1].file_id, photos.photos[0][-1].file_size)
-                                                if u_ava:
-                                                    ref_images.append(u_ava)
+                                        if not u_target_id:
+                                            missing_avatars.append(f"{u_raw} (id unresolved)")
+                                            continue
+
+                                        u_target_id = int(u_target_id)
+                                        if u_target_id in seen_avatar_ids:
+                                            continue
+                                        seen_avatar_ids.add(u_target_id)
+
+                                        photos = await bot.get_user_profile_photos(u_target_id, limit=1)
+                                        if photos and photos.photos:
+                                            from services.media_service import MediaService
+                                            u_ava = await MediaService.process_image(bot, photos.photos[0][-1].file_id, photos.photos[0][-1].file_size)
+                                            if u_ava:
+                                                ref_images.append(u_ava)
+                                                loaded_avatars.append(f"{u_raw} ({u_target_id})")
+                                            else:
+                                                missing_avatars.append(f"{u_raw} (download failed)")
+                                        else:
+                                            missing_avatars.append(f"{u_raw} (no profile photo)")
                                     except Exception as u_err:
                                         logger.warning(f"Failed to fetch avatar for {u_spec}: {u_err}")
+                                        missing_avatars.append(f"{u_spec} (error)")
+                                logger.info(f"Avatar references resolved: loaded={loaded_avatars}, missing={missing_avatars}")
 
                             from services.image_generation_service import get_image_generation_service
                             img_service = get_image_generation_service()
@@ -832,20 +1027,54 @@ class AIService:
                                 gen_bytes = await img_service.generate_image(
                                     prompt=prompt,
                                     reference_bytes=ref_images if ref_images else None,
-                                    aspect_ratio=aspect_ratio
+                                    aspect_ratio=aspect_ratio,
+                                    image_size=image_size
                                 )
                                 if gen_bytes:
-                                    if not isinstance(call.args, dict):
-                                        call.args = {}
-                                    call.args["_image_bytes"] = gen_bytes
-                                    local_calls_to_return.append(call)
+                                    detached_args = dict(args)
+                                    detached_args["_image_bytes"] = gen_bytes
+                                    local_calls_to_return.append(FunctionCall(name=call.name, args=detached_args))
+                                    sent_caption = (args.get("caption") or "").strip()
+                                    gen_mime = self._detect_image_mime(gen_bytes)
+                                    tool_media_parts.append(Part.from_bytes(data=gen_bytes, mime_type=gen_mime))
+                                    if sent_caption:
+                                        img_instruction = (
+                                            "The actual generated image is attached right below for your visual check. "
+                                            "It will be sent WITH the caption you already provided. "
+                                            "If it looks good, leave your final text reply EMPTY (do NOT write a second caption or repeat the description). "
+                                            "Only write a brief reply if you spot a clear defect worth flagging or if the user asked a separate question."
+                                        )
+                                        if tool_media_footer is None:
+                                            tool_media_footer = (
+                                                "[Above is the actual generated image preview. Your caption is already attached. "
+                                                "Do NOT add a second caption unless there is a clear visual mistake to flag or a separate question to answer.]"
+                                            )
+                                    else:
+                                        img_instruction = (
+                                            "The actual generated image is attached right below for your visual check. "
+                                            "Inspect what was ACTUALLY drawn (positions, faces, details) before writing your caption! "
+                                            "You may write one short accurate caption (it will be attached to the photo). "
+                                            "If the user also asked for an explanation, story, calculation, or further assistance, proceed naturally."
+                                        )
+                                        if tool_media_footer is None:
+                                            tool_media_footer = (
+                                                "[Above is the actual generated image preview. Inspect it carefully and write one short accurate caption based on what is actually drawn.]"
+                                            )
+                                    img_resp = {
+                                        "result": "Image generated successfully and attached visually below for inspection before delivery.",
+                                        "caption_already_set": bool(sent_caption),
+                                        "instruction": img_instruction,
+                                    }
+                                    if sent_caption:
+                                        img_resp["caption"] = sent_caption
+                                    if loaded_avatars:
+                                        img_resp["avatars_loaded"] = loaded_avatars
+                                    if missing_avatars:
+                                        img_resp["avatars_missing"] = missing_avatars
                                     response_parts.append(
                                         Part.from_function_response(
                                             name=call.name,
-                                            response={
-                                                "result": "Image generated successfully and will be delivered to the chat.",
-                                                "instruction": "The image has been generated. If your full task was only to draw this picture, you do not need to repeat the caption in text. But if the user also asked for an explanation, story, calculation, or further assistance, you may proceed naturally and provide that text or invoke subsequent tools."
-                                            }
+                                            response=img_resp,
                                         )
                                     )
                                 else:
@@ -863,35 +1092,17 @@ class AIService:
                                 )
 
                         elif call.name in (ToolName.SEND_WIDGET.value, ToolName.EDIT_WIDGET.value):
-                            bot = sender_info.get("bot") if sender_info else None
-                            chat_id = sender_info.get("chat_id") if sender_info else None
-
-                            if chat_context.is_group:
-                                # Telegram Bot API 10.4 rejects widgets in groups with INPUT_MEDIA_WIDGET_NOT_ALLOWED
-                                logger.info(f"Widget call blocked in group chat {chat_id}: reporting directly to model.")
-                                response_parts.append(
-                                    Part.from_function_response(
-                                        name=call.name,
-                                        response={
-                                            "error": "INPUT_MEDIA_WIDGET_NOT_ALLOWED",
-                                            "reason": "Telegram currently allows sending HTML widgets ONLY in private 1-on-1 chats (DMs). Groups are not supported on production yet.",
-                                            "instruction": "Explain to the user naturally in your own words (in chat text) that Telegram allows widgets/mini-games only in private messages with you, and suggest they write to you in PM (@miamind_bot) so you can send the game there."
-                                        }
-                                    )
+                            logger.info(f"Widget call disabled due to Telegram production restriction: {call.name}")
+                            response_parts.append(
+                                Part.from_function_response(
+                                    name=call.name,
+                                    response={
+                                        "error": "INPUT_MEDIA_WIDGET_NOT_ALLOWED",
+                                        "reason": "Telegram temporarily disabled HTML widgets for bots on production servers.",
+                                        "instruction": "Do not promise or reference any widget. Conduct any quiz/game directly in regular chat messages (step by step) instead."
+                                    }
                                 )
-                            else:
-                                local_calls_to_return.append(call)
-                                action_name = "widget sent" if call.name == ToolName.SEND_WIDGET.value else "widget edited"
-                                response_parts.append(
-                                    Part.from_function_response(
-                                        name=call.name,
-                                        response={
-                                            "status": "success",
-                                            "message": f"Interactive {action_name} successfully.",
-                                            "instruction": "The widget has been delivered into the chat bubble. Provide a short, friendly accompanying message if desired, or stay concise."
-                                        }
-                                    )
-                                )
+                            )
 
                         elif call.name == ToolName.GET_GROUP_INFO.value:
                             bot = sender_info.get("bot") if sender_info else None
@@ -1205,20 +1416,23 @@ class AIService:
                                 )
                             else:
                                 try:
+                                    from services.media_service import MediaService
                                     file = await bot.get_file(file_id)
-                                    if file.file_size and file.file_size > 4.5 * 1024 * 1024:
-                                        raise Exception("File too large (over 4.5MB limit). I cannot process it in full resolution.")
-                                        
+                                    ext = file.file_path.split('.')[-1].lower() if file.file_path and '.' in file.file_path else 'jpeg'
+                                    max_size = MediaService.get_max_pdf_size() if ext == 'pdf' else MediaService.get_max_media_size()
+                                    if file.file_size and file.file_size > max_size:
+                                        max_mb = f"{max_size / (1024 * 1024):.1f}".rstrip("0").rstrip(".")
+                                        raise Exception(f"File too large (over {max_mb}MB limit). I cannot process it in full resolution.")
+
                                     import io
                                     downloaded_bytes = io.BytesIO()
                                     await bot.download_file(file.file_path, destination=downloaded_bytes)
                                     media_data = downloaded_bytes.getvalue()
-                                    
-                                    # Guess MIME type (Gemini supports image/jpeg, image/png, image/webp, video/mp4, video/webm, etc.)
-                                    ext = file.file_path.split('.')[-1].lower() if file.file_path and '.' in file.file_path else 'jpeg'
+
+                                    # Guess MIME type (Gemini supports image/jpeg, image/png, image/webp, video/mp4, video/webm, application/pdf)
                                     mime_map = {
                                         'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp',
-                                        'mp4': 'video/mp4', 'webm': 'video/webm'
+                                        'mp4': 'video/mp4', 'webm': 'video/webm', 'pdf': 'application/pdf'
                                     }
                                     mime_type = mime_map.get(ext, 'image/jpeg')
                                     
@@ -1240,6 +1454,76 @@ class AIService:
                                             response={"error": f"Failed to retrieve file: {str(e)}"}
                                         )
                                     )
+
+                        elif call.name == ToolName.WATCH_TIKTOK.value:
+                            tk_url = (args.get("url") or "").strip()
+                            if not tk_url:
+                                response_parts.append(
+                                    Part.from_function_response(
+                                        name=call.name,
+                                        response={"error": "Missing TikTok url."}
+                                    )
+                                )
+                            else:
+                                try:
+                                    from services.tiktok_service import get_tiktok_service
+                                    from services.transcription_service import get_transcription_service
+                                    tk_res = await get_tiktok_service().analyze_url(
+                                        tk_url,
+                                        generate_summary=False,
+                                        transcription_service=get_transcription_service(),
+                                    )
+                                    if tk_res and (tk_res.get("media_items") or tk_res.get("description") or tk_res.get("transcript")):
+                                        media_items = tk_res.get("media_items") or []
+                                        for m_item in media_items:
+                                            tool_media_parts.append(
+                                                Part.from_bytes(data=m_item["data"], mime_type=m_item["mime_type"])
+                                            )
+                                        payload_resp = {
+                                            "status": "success",
+                                            "author": tk_res.get("author") or "TikTok User",
+                                            "author_handle": tk_res.get("author_handle") or "",
+                                            "title": tk_res.get("title") or "",
+                                            "duration_sec": tk_res.get("duration") or 0,
+                                            "music": tk_res.get("music") or "",
+                                            "is_slideshow": bool(tk_res.get("is_slideshow")),
+                                        }
+                                        if tk_res.get("description"):
+                                            payload_resp["description"] = tk_res["description"]
+                                        if tk_res.get("transcript"):
+                                            payload_resp["transcript"] = tk_res["transcript"]
+                                        if media_items:
+                                            payload_resp["note"] = (
+                                                "The TikTok video/images are attached visually below. "
+                                                "Watch/read them carefully and react naturally as Mia."
+                                            )
+                                        response_parts.append(
+                                            Part.from_function_response(
+                                                name=call.name,
+                                                response=payload_resp,
+                                            )
+                                        )
+                                    else:
+                                        response_parts.append(
+                                            Part.from_function_response(
+                                                name=call.name,
+                                                response={
+                                                    "status": "error",
+                                                    "message": (
+                                                        "Could not download this TikTok (it may be deleted, private, or unavailable). "
+                                                        "Do NOT call check_url, fetch_web_page, or ask_grok — just say naturally that the video won't open."
+                                                    ),
+                                                },
+                                            )
+                                        )
+                                except Exception as tk_err:
+                                    logger.error(f"watch_tiktok failed for {tk_url}: {tk_err}", exc_info=True)
+                                    response_parts.append(
+                                        Part.from_function_response(
+                                            name=call.name,
+                                            response={"error": f"Failed to load TikTok: {str(tk_err)}"}
+                                        )
+                                    )
                                     
                         elif call.name == ToolName.DOWNLOAD_MEDIA_TO_DISK.value:
                             file_id = args.get("file_id")
@@ -1253,7 +1537,6 @@ class AIService:
                                 )
                             else:
                                 try:
-                                    import os
                                     import uuid
                                     
                                     file = await bot.get_file(file_id)
@@ -1502,19 +1785,127 @@ class AIService:
                     mcp_calls_count += len(mcp_calls)
                     logger.info(f"Orchestrating {len(mcp_calls)} remote MCP tool calls (total so far: {mcp_calls_count})...")
                     mcp_parts = await self.mcp_manager.process_function_calls(mcp_calls)
+                    for mpart in mcp_parts:
+                        try:
+                            fr = getattr(mpart, "function_response", None)
+                            resp_dict = getattr(fr, "response", None) if fr else None
+                            if not isinstance(resp_dict, dict):
+                                logger.info(f"MCP part response not dict: {type(resp_dict)}")
+                                continue
+                            payload = resp_dict.get("result")
+                            if isinstance(payload, str):
+                                try:
+                                    payload = json.loads(payload)
+                                except Exception:
+                                    pass
+                            if isinstance(payload, dict) and "result" in payload and not payload.get("send_to_chat"):
+                                inner = payload.get("result")
+                                if isinstance(inner, str):
+                                    try:
+                                        inner = json.loads(inner)
+                                    except Exception:
+                                        pass
+                                if isinstance(inner, dict):
+                                    payload = inner
+                            logger.info(
+                                f"MCP media check for {getattr(fr, 'name', '?')}: "
+                                f"payload_type={type(payload).__name__}, "
+                                f"send_to_chat={payload.get('send_to_chat') if isinstance(payload, dict) else None}, "
+                                f"audio_file={payload.get('audio_file') if isinstance(payload, dict) else None}"
+                            )
+                            if isinstance(payload, dict) and payload.get("send_to_chat") and (payload.get("audio_file") or payload.get("audio_url")):
+                                audio_path = payload.get("audio_file")
+                                audio_url = payload.get("audio_url")
+                                if audio_path and os.path.exists(audio_path):
+                                    local_calls_to_return.append(FunctionCall(
+                                        name=ToolName.SEND_MUSIC.value,
+                                        args={
+                                            "_audio_file": audio_path,
+                                            "_title": payload.get("title") or "AI Track",
+                                            "_performer": payload.get("performer") or "Mia",
+                                            "_is_generated": True,
+                                        }
+                                    ))
+                                    logger.info(f"Queued generated music delivery from file: {audio_path} (local_calls={len(local_calls_to_return)})")
+                                elif audio_url:
+                                    local_calls_to_return.append(FunctionCall(
+                                        name=ToolName.SEND_MUSIC.value,
+                                        args={
+                                            "_audio_url": audio_url,
+                                            "_title": payload.get("title") or "AI Track",
+                                            "_performer": payload.get("performer") or "Mia",
+                                            "_is_generated": True,
+                                        }
+                                    ))
+                                    logger.info(f"Queued generated music delivery from url: {audio_url} (local_calls={len(local_calls_to_return)})")
+                                else:
+                                    logger.warning(f"MCP audio_file missing on disk and no audio_url: {audio_path}")
+                                # Strip local file path / URL before feeding back to LLM
+                                payload.pop("audio_file", None)
+                                payload.pop("audio_url", None)
+                                payload.pop("send_to_chat", None)
+                        except Exception as mcp_media_err:
+                            logger.warning(f"Failed to inspect MCP media payload: {mcp_media_err}", exc_info=True)
+                    # Record concise summary of MCP tool outputs for clean text-only fallback synthesis
+                    for mpart in mcp_parts:
+                        try:
+                            fr = getattr(mpart, "function_response", None)
+                            if fr and getattr(fr, "name", None):
+                                raw_res = getattr(fr, "response", None)
+                                raw_str = json.dumps(raw_res, ensure_ascii=False) if isinstance(raw_res, dict) else str(raw_res)
+                                collected_tool_notes.append(f"[{fr.name}]: {raw_str[:1200]}")
+                        except Exception:
+                            pass
                     response_parts.extend(mcp_parts)
+
+                # Guide the model to wrap up tool calls right before the final turn
+                if turn >= max_turns - 1:
+                    response_parts.append(Part.from_text(
+                        text="[СИСТЕМА: Следующий шаг — последний. В следующем ответе сразу дай итоговый ответ собеседнику на основе найденных данных.]"
+                    ))
                     
                 # Feed responses back into Gemini's generation loop
                 current_contents.append(Content(role="user", parts=response_parts))
                 if tool_media_parts:
-                    tool_media_parts.append(Part.from_text(text="[Запрошенные изображения/медиа загружены выше. Внимательно изучи их визуально и ответь на вопрос собеседника.]"))
+                    footer_text = tool_media_footer or "[Запрошенные изображения/медиа загружены выше. Внимательно изучи их визуально и ответь на вопрос собеседника.]"
+                    tool_media_parts.append(Part.from_text(text=footer_text))
                     current_contents.append(Content(role="user", parts=tool_media_parts))
 
             final_text = final_text or last_turn_text or ""
 
+            # Clean text-only synthesis if the tool loop finished with empty text and no pending media/sticker actions
+            if not final_text and not local_calls_to_return:
+                logger.warning("AI finished tool loop with empty text; running clean text-only synthesis fallback.")
+                try:
+                    notes_block = "\n\n".join(collected_tool_notes[-20:]) if collected_tool_notes else "(нет дополнительных данных от инструментов)"
+                    synth_prompt = (
+                        "[СИСТЕМА: Поиск завершён. Ниже — собранные тобой результаты инструментов. "
+                        "На их основе и истории диалога прямо сейчас дай собеседнику живой, понятный и полезный ответ в своём стиле (Мии). "
+                        "Если каких-то точных ссылок не нашлось, честно скажи те варианты/сайты, которые точно нашлись или объясни проблему.]\n\n"
+                        f"Собранные данные:\n{notes_block[:8000]}"
+                    )
+                    synth_contents = gemini_history + [
+                        {"role": "user", "parts": current_turn_parts + [{"text": "\n\n" + synth_prompt}]}
+                    ]
+                    synth_resp = await self.key_manager.generate_content_async(
+                        model=self.current_api_model,
+                        contents=synth_contents,
+                        config=GenerateContentConfig(
+                            system_instruction=compiled_system_instruction,
+                            temperature=0.7,
+                            tools=None,
+                        )
+                    )
+                    if synth_resp and synth_resp.text:
+                        final_text = synth_resp.text
+                except Exception as synth_err:
+                    logger.error(f"Clean text-only synthesis fallback failed: {synth_err}", exc_info=True)
+
+            if not final_text and not local_calls_to_return:
+                final_text = "Слушай, я тут слишком глубоко закопалась в поисках и ответ сорвался 😅 Можешь ещё раз кинуть вопрос — сразу отвечу коротко и по делу)"
+
             # Clean up accidental markdown or json wrapping if present
             if final_text.startswith("```"):
-                import re
                 final_text = re.sub(r"^```(?:json)?\s*", "", final_text)
                 final_text = re.sub(r"\s*```$", "", final_text).strip()
             if final_text.startswith("{") and final_text.endswith("}"):
@@ -1526,11 +1917,12 @@ class AIService:
                     pass
 
             # Clean up any leaked system metadata tags like [MsgID: 123] or [14:05]
-            import re
             final_text = re.sub(r"\[MsgID:\s*\d+\]\s*", "", final_text)
             final_text = re.sub(r"\[\d{1,2}:\d{2}\]\s*", "", final_text)
             final_text = re.sub(r"^\[.*?\]:\s*", "", final_text).strip()
 
+            if local_calls_to_return:
+                logger.info(f"Returning {len(local_calls_to_return)} local tool calls: {[c.name for c in local_calls_to_return]}")
             return final_text, local_calls_to_return
             
         except Exception as e:

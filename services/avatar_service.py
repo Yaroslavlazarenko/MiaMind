@@ -56,7 +56,7 @@ class AvatarService:
                     Part.from_bytes(data=avatar_bytes, mime_type="image/jpeg")
                 ])
             ]
-            resp = key_manager.generate_content(
+            resp = await key_manager.generate_content_async(
                 model=vision_model,
                 contents=contents,
                 config=GenerateContentConfig(temperature=0.3)

@@ -348,7 +348,7 @@ HTML_TEMPLATE = """
                 const p = data.proactive || {};
                 document.getElementById('proactive_research_enabled').checked = p.research_enabled !== false;
                 document.getElementById('proactive_messaging_enabled').checked = p.messaging_enabled !== false;
-                document.getElementById('proactive_research_interval').value = p.research_interval_hours || 2;
+                document.getElementById('proactive_research_interval').value = p.research_interval_hours || 4;
                 document.getElementById('proactive_messaging_interval').value = p.messaging_check_interval_hours || 1.5;
                 document.getElementById('proactive_awake_start').value = p.awake_hour_start ?? 9;
                 document.getElementById('proactive_awake_end').value = p.awake_hour_end ?? 0;
@@ -389,7 +389,7 @@ HTML_TEMPLATE = """
                 proactive: {
                     research_enabled: document.getElementById('proactive_research_enabled').checked,
                     messaging_enabled: document.getElementById('proactive_messaging_enabled').checked,
-                    research_interval_hours: parseFloat(document.getElementById('proactive_research_interval').value) || 2,
+                    research_interval_hours: parseFloat(document.getElementById('proactive_research_interval').value) || 4,
                     messaging_check_interval_hours: parseFloat(document.getElementById('proactive_messaging_interval').value) || 1.5,
                     awake_hour_start: parseInt(document.getElementById('proactive_awake_start').value) ?? 9,
                     awake_hour_end: parseInt(document.getElementById('proactive_awake_end').value) ?? 0,

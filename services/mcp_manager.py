@@ -95,7 +95,8 @@ class MCPServerAdapter:
         else:
             mcp_name = self.tool_mappings.get(gemini_name, gemini_name)
             logger.info(f"Executing remote MCP tool: {mcp_name} on {self.name} with args {args}")
-            result = await asyncio.wait_for(self.session.call_tool(mcp_name, args), timeout=180.0)
+            call_timeout = 390.0 if mcp_name == "generate_music" else 180.0
+            result = await asyncio.wait_for(self.session.call_tool(mcp_name, args), timeout=call_timeout)
             final_val = self._extract_result_content(result)
             if getattr(result, "isError", False):
                 err_str = str(final_val).lower()
@@ -329,10 +330,10 @@ class MCPConnectionManager:
         mcp_type = config.get("type")
         headers = config.get("headers", {})
         if url and mcp_type == "sse":
-            return sse_client(url=url, headers=headers, sse_read_timeout=300.0)
+            return sse_client(url=url, headers=headers, sse_read_timeout=420.0)
         if url:
             return streamable_http_client(
                 url=url,
-                http_client=httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(10.0, read=300.0, write=60.0, connect=10.0))
+                http_client=httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(10.0, read=420.0, write=60.0, connect=10.0))
             )
         return None

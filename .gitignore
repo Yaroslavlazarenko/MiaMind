@@ -31,3 +31,6 @@ TODO
 test1.py
 test2.py
 .vexp/
+
+# Runtime data (cookies, caches)
+data/

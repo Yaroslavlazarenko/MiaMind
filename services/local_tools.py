@@ -60,21 +60,23 @@ def search_stickers(emotion: str, query: str = "") -> str:
     return f"Searching stickers for {emotion} {query}"
 
 @mcp.tool(name=ToolName.SEND_VOICE.value)
-def send_voice(text_to_speak: str, language: str = "auto", voice: Optional[str] = "female") -> str:
+def send_voice(text_to_speak: str, language: str = "auto", voice: Optional[str] = "female", speed: float = 1.0) -> str:
     """Send a voice message instead of a text message. Use this when you want to feel more intimate, lively, conveying genuine emotion, singing a phrase, whispering, or when the user asks you to send a voice.
 
     IMPORTANT PROMPTING GUIDELINES FOR VOICE:
-    1. Tone and Delivery Instructions: You can specify emotion, tone, pacing, or whispering at the very beginning of the text or in square/angle brackets, e.g.:
+    1. Tone and Delivery Instructions: You can specify emotion, tone, or whispering at the very beginning of the text or in square/angle brackets, e.g.:
        "[Speak in a cheerful, playful, and flirty tone] Привет, я так рада тебя слышать!"
        "[Whispering softly] Слушай, только никому не говори..."
     2. Actions & Expressive Sounds: You can include sound/action descriptions directly inside angle brackets < ... > within the text, and the neural voice model will act them out naturally, e.g.:
        "<laughs softly> Ой, ну ты и шутник! <sighs> Я уж думала, ты забыл обо мне."
        "<giggles> Ну ладно-ладно, уговорил!"
+    3. Speech Speed: Use the numeric `speed` parameter (0.5 to 2.0, default 1.0) whenever you want slower/faster speech (e.g., `0.75` or `0.85` for slow clear pronunciation, `1.2`–`1.4` for faster delivery). Do NOT also put speed instructions like "at 0.75x speed" inside `[...]` tags when using `speed`, or the slowdown/speedup will stack!
 
     Args:
         text_to_speak: The text that will be converted to a voice message (with tone cues and <actions>).
         language: Language hint ('auto', 'uk', 'ru', 'en', 'de').
         voice: Voice gender or name for speech synthesis. Defaults to 'female' (alias for expressive natural voice Fola). Use 'male' (alias for Puck) for male speech. Concrete voices also supported: 'Aoede', 'Kore', 'Zephyr', 'Charon', 'Fenrir'.
+        speed: Playback speed multiplier from 0.5 (half speed) to 2.0 (double speed). Default is 1.0.
     """
     return f"Sending voice message"
 
@@ -100,10 +102,11 @@ def send_music(track_id: Optional[str] = None, query: Optional[str] = None, capt
 
 @mcp.tool(name=ToolName.GENERATE_IMAGE.value)
 def generate_image(
-    prompt: str, 
-    aspect_ratio: str = "auto", 
+    prompt: str,
+    aspect_ratio: str = "auto",
+    image_size: str = "auto",
     use_group_avatar: bool = False,
-    reference_message_ids: Optional[List[int]] = None, 
+    reference_message_ids: Optional[List[int]] = None,
     reference_avatar_users: Optional[List[str]] = None,
     caption: Optional[str] = None
 ) -> str:
@@ -111,7 +114,8 @@ def generate_image(
     Use this when the user asks to draw, generate, or create an image, photo, art, or avatar.
     Args:
         prompt: Detailed description of the image to generate (scene, objects, style, mood, lighting). For modifications, describe what to change and what to preserve from the reference.
-        aspect_ratio: Image format: '1:1' (square, avatar), '9:16' (vertical phone wallpaper, stories), '16:9' (wide landscape, desktop wallpaper), '4:3', or 'auto'.
+        aspect_ratio: Exact image aspect ratio: '1:1' (square, avatar), '9:16' (vertical phone wallpaper, stories), '16:9' (wide landscape, desktop wallpaper), '4:3', '3:4', '3:2', '2:3', '4:5', '5:4', '21:9' (ultrawide banner), '1:4', '4:1', '1:8', '8:1', or 'auto' (model default, usually 1:1). Always specify explicitly when a non-square format fits the request.
+        image_size: Output resolution tier: '512' (small fast preview), '1K' (standard ~1024px), '2K' (high-res ~2048px), '4K' (ultra-high-res ~4096px), or 'auto' (default). Use '2K' or '4K' when high resolution, crisp detail, or wallpaper quality is requested.
         use_group_avatar: Set to TRUE if the user asks to use, edit, improve, or restyle the GROUP/CHAT AVATAR (e.g. 'возьми аву группы', 'сделай нашу аву группы круче', 'сделай день на аве группы'). You have full access to the group's photo!
         reference_message_ids: Optional list of past message IDs containing photos in the chat to use as visual reference (e.g. [79230]). The system downloads and feeds the exact image files to the model.
         reference_avatar_users: Optional list of usernames, names, or IDs whose profile avatars should be used as reference (e.g. ['me', '@aleii', 'Мишаня']). You can pass MULTIPLE users to generate them together in one photo!
@@ -187,10 +191,10 @@ def get_user_facts(user_id: int) -> str:
 
 @mcp.tool(name=ToolName.ANALYZE_PAST_MEDIA.value)
 def analyze_past_media(file_id: str, specific_question: str = "") -> str:
-    """Fetch and view the full, original image or video from the chat history. Use this if you need to look closer at a photo or video sent previously that only has a text placeholder/summary in your history.
+    """Fetch and view the full, original image, video, or PDF document from the chat history. Use this if you need to look closer at a photo, video, or PDF sent previously that only has a text placeholder/summary in your history.
     Args:
         file_id: The exact Telegram FileID found in the history placeholder (e.g. FileID: AgAD...).
-        specific_question: Optional. What specifically do you want to look for in this image/video?
+        specific_question: Optional. What specifically do you want to look for in this image/video/PDF?
     """
     return f"Fetching raw media {file_id}..."
 
@@ -333,6 +337,16 @@ def edit_widget(message_id: int, chat_data: str) -> str:
     """
     return f"Editing widget {message_id} data"
 
+@mcp.tool(name=ToolName.WATCH_TIKTOK.value)
+def watch_tiktok(url: str) -> str:
+    """Download and visually watch/analyze a TikTok video or photo slideshow (tiktok.com, vm.tiktok.com, vt.tiktok.com).
+    Call this whenever a user refers to a TikTok link from chat history (or sends one that wasn't auto-analyzed yet) so you can actually see the video frames, read on-screen text, and hear the audio.
+    NEVER use check_url, fetch_web_page, web_fetch_exa, or ask_grok for TikTok links — they only see blocked HTML metadata, whereas watch_tiktok downloads and shows you the actual video/slides.
+    Args:
+        url: The TikTok URL (e.g. 'https://vm.tiktok.com/ZN8Q5gbXN/' or 'https://www.tiktok.com/@user/video/123...').
+    """
+    return f"Watching TikTok: {url}"
+
 # Export the raw functions for Gemini
 local_tools_list = [
     add_reaction,
@@ -345,8 +359,6 @@ local_tools_list = [
     search_music,
     send_music,
     generate_image,
-    send_widget,
-    edit_widget,
     search_history,
     get_history_by_date,
     ignore_message,
@@ -364,7 +376,8 @@ local_tools_list = [
     list_scheduled_tasks,
     delete_scheduled_task,
     edit_scheduled_task,
-    queue_research_topic
+    queue_research_topic,
+    watch_tiktok
 ]
 
 # Tools safe for Gatekeeper to use (read-only)

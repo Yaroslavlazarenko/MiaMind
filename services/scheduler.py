@@ -109,7 +109,7 @@ class ProactiveScheduler:
                     success = await self._proactive.do_research_cycle()
                     logger.info(f"Proactive research loop: cycle {'succeeded' if success else 'failed/skipped'}")
 
-                interval_hours = cfg.get("research_interval_hours", 2)
+                interval_hours = cfg.get("research_interval_hours", 4)
                 # Add ±15% jitter to avoid deterministic patterns
                 jitter = interval_hours * 0.15 * (random.random() * 2 - 1)
                 sleep_seconds = (interval_hours + jitter) * 3600
@@ -270,6 +270,19 @@ class ProactiveScheduler:
                 f"Через ask_grok найди СВЕЖИЕ, НОВЫЕ события и факты за сегодняшний день, о которых чат ещё не слышал.\n"
             )
 
+        # Check if task requests audio/voice only so we don't force HTML formatting instructions
+        wants_voice = any(w in task_desc.lower() for w in ["send_voice", "голосов", "подкаст", "аудио"])
+        format_section = (
+            f"ФОРМАТ ОТВЕТА:\n"
+            f"- Задача требует отправки голосового сообщения/подкаста через инструмент send_voice.\n"
+            f"- НЕ дублируй текст подкаста или ссылки отдельным текстовым сообщением, если задача явно просит только аудио!\n"
+            if wants_voice else
+            f"ТРЕБОВАНИЯ К ФОРМАТИРОВАНИЮ (СТРОГО TELEGRAM HTML):\n"
+            f"- Используй теги Telegram HTML: <b>жирный заголовок</b>, <i>курсив</i>.\n"
+            f"- Ссылки на первоисточники делай СТРОГО через тег: <a href=\"URL\">Название источника</a> (никогда не пиши [текст](url) в Markdown!).\n"
+            f"- Пункты оформляй красиво через эмодзи или маркеры •.\n"
+        )
+
         # Construct prompt for the model
         prompt = (
             f"[⏰ НАПОМИНАНИЕ / ЗАДАЧА ПО РАСПИСАНИЮ]\n"
@@ -282,51 +295,109 @@ class ProactiveScheduler:
             f"1. В запросе к ask_grok ОБЯЗАТЕЛЬНО указывай дату: 'новости за {today_date_str}' или 'события за последние 24 часа'.\n"
             f"2. Бери ТОЛЬКО свежие новости, опубликованные СЕГОДНЯ ({today_date_str}). Старые новости за вчера или прошлые дни КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ к публикации!"
             f"{dedup_section}\n"
-            f"ТРЕБОВАНИЯ К ФОРМАТИРОВАНИЮ (СТРОГО TELEGRAM HTML):\n"
-            f"- Используй теги Telegram HTML: <b>жирный заголовок</b>, <i>курсив</i>.\n"
-            f"- Ссылки на первоисточники делай СТРОГО через тег: <a href=\"URL\">Название источника</a> (никогда не пиши [текст](url) в Markdown!).\n"
-            f"- Пункты оформляй красиво через эмодзи или маркеры •.\n\n"
+            f"{format_section}\n"
             f"Обратись к участникам чата и выполни задачу естественно, дружелюбно и живо в своем характере (Миа). "
             f"Не упоминай системные теги и технический ID вслух, просто выполни задачу."
         )
 
         from services.ai_service import get_ai_service
+        from core.engine.tool_executor import ToolExecutorService
+        from bot.handlers import _get_generation_lock, _extract_photo_meta, split_and_balance_html
+        import html
+
         ai_service = get_ai_service()
 
+        class _ScheduledMessageAdapter:
+            """Minimal aiogram.Message-compatible adapter for ToolExecutorService in scheduled tasks."""
+            def __init__(self, bot, chat_id: int, is_group: bool):
+                self.bot = bot
+                self.chat = type("Chat", (), {"id": chat_id, "type": "supergroup" if is_group else "private"})()
+                self.message_id = 0
+
+            async def answer(self, text, **kwargs):
+                return await self.bot.send_message(chat_id=self.chat.id, text=text, **kwargs)
+
+            async def answer_voice(self, voice, **kwargs):
+                return await self.bot.send_voice(chat_id=self.chat.id, voice=voice, **kwargs)
+
+            async def answer_photo(self, photo, **kwargs):
+                return await self.bot.send_photo(chat_id=self.chat.id, photo=photo, **kwargs)
+
+            async def answer_audio(self, audio, **kwargs):
+                return await self.bot.send_audio(chat_id=self.chat.id, audio=audio, **kwargs)
+
+            async def answer_sticker(self, sticker, **kwargs):
+                return await self.bot.send_sticker(chat_id=self.chat.id, sticker=sticker, **kwargs)
+
         try:
-            response_text, tool_calls = await ai_service.generate_response(
-                text=prompt,
-                chat_context=chat_context
-            )
-
-            sent_msg = None
-            if response_text:
-                import html
-                from bot.handlers import split_and_balance_html
-
-                parts = split_and_balance_html(response_text)
-                for part in parts:
-                    try:
-                        sent_msg = await self._bot.send_message(
-                            chat_id=chat_id,
-                            text=part,
-                            parse_mode="HTML"
-                        )
-                    except Exception:
-                        safe_part = html.escape(part)
-                        sent_msg = await self._bot.send_message(
-                            chat_id=chat_id,
-                            text=safe_part
-                        )
-
-            # Record bot's message into history
-            if sent_msg and response_text:
-                await chat_context.add_message(
-                    role="model",
-                    text=response_text,
-                    message_id=sent_msg.message_id,
-                    timestamp=datetime.now(ODESSA_TZ).strftime("%Y-%m-%d %H:%M")
+            lock = _get_generation_lock(chat_id)
+            async with lock:
+                sender_info = {
+                    "bot": self._bot,
+                    "chat_id": chat_id,
+                    "message_id": 0,
+                    "timestamp": now_local.strftime("%Y-%m-%d %H:%M"),
+                }
+                response_text, tool_calls = await ai_service.generate_response(
+                    text=prompt,
+                    chat_context=chat_context,
+                    sender_info=sender_info,
                 )
+
+                logger.info(
+                    f"Scheduled task {task_id} AI returned: response_text={repr(response_text[:150]) if response_text else 'EMPTY'}, "
+                    f"tool_calls={len(tool_calls)}"
+                )
+
+                db_response_text = ""
+                bot_msg_to_save = None
+                if tool_calls:
+                    adapter_msg = _ScheduledMessageAdapter(self._bot, chat_id, chat_context.is_group)
+                    db_response_text, bot_msg_to_save, _, _, response_text = (
+                        await ToolExecutorService.execute_local_tools(
+                            adapter_msg, chat_context, tool_calls, response_text
+                        )
+                    )
+
+                ts_str = datetime.now(ODESSA_TZ).strftime("%Y-%m-%d %H:%M")
+
+                sent_msg = None
+                if response_text:
+                    parts = split_and_balance_html(response_text)
+                    for part in parts:
+                        try:
+                            sent_msg = await self._bot.send_message(
+                                chat_id=chat_id,
+                                text=part,
+                                parse_mode="HTML"
+                            )
+                        except Exception:
+                            safe_part = html.escape(part)
+                            sent_msg = await self._bot.send_message(
+                                chat_id=chat_id,
+                                text=safe_part
+                            )
+
+                # Record text message into history
+                if sent_msg and response_text:
+                    await chat_context.add_message(
+                        role="model",
+                        text=response_text,
+                        message_id=sent_msg.message_id,
+                        timestamp=ts_str
+                    )
+
+                # Record local tool output (e.g. voice, photo, sticker, music) into history
+                if db_response_text and bot_msg_to_save:
+                    b_media_type, b_file_id = _extract_photo_meta(bot_msg_to_save)
+                    await chat_context.add_message(
+                        role="model",
+                        text=db_response_text.strip(),
+                        message_id=bot_msg_to_save.message_id,
+                        timestamp=ts_str,
+                        media_type=b_media_type,
+                        file_id=b_file_id,
+                    )
 
             # Schedule next run or mark completed
             now_utc = datetime.now(timezone.utc)
