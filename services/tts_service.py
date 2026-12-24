@@ -36,7 +36,10 @@ class TTSService:
     # gemini-live-1 (BidiGenerateContent) is the only Gemini path that actually applies
     # speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName (verified: Puck measures ~147 Hz vs
     # Fola ~187 Hz), and it reads the script verbatim, so long podcasts go through it.
-    LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-live-1")
+    # Mia always goes through the universal-gateway `gemini-audio` alias: on the Live WebSocket
+    # path the gateway resolves it to gemini-live-1 first (honours the voice), on HTTP it stays
+    # gemini-audio. Keeping one alias name means routing changes never need a bot release.
+    LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-audio")
     LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", "Fola")
     LIVE_CHUNK_CHARS = 700
     LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -378,7 +381,8 @@ class TTSService:
             base = "wss://" + base[len("https://"):]
         elif base.startswith("http://"):
             base = "ws://" + base[len("http://"):]
-        return f"{base}{self.LIVE_WS_PATH}"
+        # The gateway reads the requested model from `?model=` and resolves aliases from it.
+        return f"{base}{self.LIVE_WS_PATH}?model={self.LIVE_MODEL}"
 
     def _live_voice_name(self, voice: Optional[str]) -> str:
         raw = (voice or "").strip()
