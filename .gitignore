@@ -34,3 +34,7 @@ test2.py
 
 # Runtime data (cookies, caches)
 data/
+
+# Editor and agent backups
+*.bak
+*.bak-*

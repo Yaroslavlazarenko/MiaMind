@@ -54,7 +54,7 @@ class TTSService:
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
         self.base_url = (self.config.gemini_base_url or "http://172.17.0.1:8080").rstrip("/")
-        self.api_key = self.config.gemini_api_key or "REMOVED"
+        self.api_key = self.config.gemini_api_key
 
     @property
     def is_configured(self) -> bool:

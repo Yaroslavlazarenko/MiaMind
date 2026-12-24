@@ -59,8 +59,8 @@ Extend Mia's capabilities endlessly without modifying her core code:
 
 ### 1. Clone & Configure
 ```bash
-git clone https://github.com/Yaroslavlazarenko/GeminiBot.git
-cd GeminiBot
+git clone https://github.com/Yaroslavlazarenko/MiaMind.git
+cd MiaMind
 cp .env.example .env
 ```
 

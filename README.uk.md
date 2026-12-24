@@ -41,8 +41,8 @@
 
 ### 1. Клонування та налаштування
 ```bash
-git clone https://github.com/Yaroslavlazarenko/GeminiBot.git
-cd GeminiBot
+git clone https://github.com/Yaroslavlazarenko/MiaMind.git
+cd MiaMind
 cp .env.example .env
 ```
 
