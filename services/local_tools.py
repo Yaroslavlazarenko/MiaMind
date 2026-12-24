@@ -60,22 +60,31 @@ def search_stickers(emotion: str, query: str = "") -> str:
     return f"Searching stickers for {emotion} {query}"
 
 @mcp.tool(name=ToolName.SEND_VOICE.value)
-def send_voice(text_to_speak: str, language: str = "auto", voice: Optional[str] = "female", speed: float = 1.0) -> str:
-    """Send a voice message instead of a text message. Use this when you want to feel more intimate, lively, conveying genuine emotion, singing a phrase, whispering, or when the user asks you to send a voice.
+def send_voice(
+    text_to_speak: str,
+    instruction: str = "",
+    language: str = "auto",
+    voice: Optional[str] = "female",
+    speed: float = 1.0,
+) -> str:
+    """Send a voice message instead of a text message. Use this when you want to feel more intimate, lively, conveying genuine emotion, whispering, narrating a podcast, or when the user asks for a voice note.
 
     IMPORTANT PROMPTING GUIDELINES FOR VOICE:
-    1. Tone and Delivery Instructions: You can specify emotion, tone, or whispering at the very beginning of the text or in square/angle brackets, e.g.:
-       "[Speak in a cheerful, playful, and flirty tone] Привет, я так рада тебя слышать!"
-       "[Whispering softly] Слушай, только никому не говори..."
-    2. Actions & Expressive Sounds: You can include sound/action descriptions directly inside angle brackets < ... > within the text, and the neural voice model will act them out naturally, e.g.:
-       "<laughs softly> Ой, ну ты и шутник! <sighs> Я уж думала, ты забыл обо мне."
-       "<giggles> Ну ладно-ладно, уговорил!"
-    3. Speech Speed: Use the numeric `speed` parameter (0.5 to 2.0, default 1.0) whenever you want slower/faster speech (e.g., `0.75` or `0.85` for slow clear pronunciation, `1.2`–`1.4` for faster delivery). Do NOT also put speed instructions like "at 0.75x speed" inside `[...]` tags when using `speed`, or the slowdown/speedup will stack!
+    1. Always write `instruction` IN THE EXACT SAME LANGUAGE as `text_to_speak`!
+       This instruction is passed directly as the voice model's system instruction, so writing it in the target language keeps the voice, accent, and delivery 100% locked to that language (NEVER write English instructions for Russian/Ukrainian/German audio!).
+       Examples:
+       - Russian: instruction="Ты — диктор Мия. Прочитай текст вслух дословно, тёплым, живым и слегка игривым женским голосом, строго по-русски, без перевода и без перехода на английский язык. Не добавляй отсебятины."
+       - Ukrainian: instruction="Ти — дикторка Мія. Прочитай текст вголос дослівно, теплим і жвавим жіночим голосом, суворо українською мовою, без перекладу й без переходу на англійську."
+       - German: instruction="Du bist Sprecherin Mia. Lies den Text wortwörtlich mit warmer, lebendiger weiblicher Stimme ausschließlich auf Deutsch vor, ohne ins Englische zu wechseln."
+       - English: instruction="You are Mia. Read the text aloud verbatim in a warm, lively, expressive female voice without adding extra commentary."
+    2. Keep `text_to_speak` as clean spoken text in the target language. Do NOT put English tags like `[Speak in ...]` or `<laughs>` into Russian/Ukrainian/German text, as English tags cause the voice model to switch into English! Express tone, warmth, whispering, pauses, or emotion inside `instruction` (in the target language).
+    3. Speech Speed: Use the numeric `speed` parameter (0.5 to 2.0, default 1.0) whenever you want slower/faster speech (e.g., `0.75`–`0.85` for slow clear pronunciation, `1.2`–`1.4` for faster delivery). Do NOT duplicate speed instructions inside `instruction`.
 
     Args:
-        text_to_speak: The text that will be converted to a voice message (with tone cues and <actions>).
-        language: Language hint ('auto', 'uk', 'ru', 'en', 'de').
-        voice: Voice gender or name for speech synthesis. Defaults to 'female' (alias for expressive natural voice Fola). Use 'male' (alias for Puck) for male speech. Concrete voices also supported: 'Aoede', 'Kore', 'Zephyr', 'Charon', 'Fenrir'.
+        text_to_speak: Clean text to be spoken aloud verbatim.
+        instruction: Voice/acting system instruction written STRICTLY in the same language as `text_to_speak` (tone, mood, narrator role, and strict verbatim single-speaker rule).
+        language: Language hint ('auto', 'ru', 'uk', 'en', 'de', etc.).
+        voice: Voice gender or name for speech synthesis. Defaults to 'female' (alias for Fola). Use 'male' (alias for Puck) for male speech. Concrete voices also supported: 'Aoede', 'Kore', 'Zephyr', 'Charon', 'Fenrir'.
         speed: Playback speed multiplier from 0.5 (half speed) to 2.0 (double speed). Default is 1.0.
     """
     return f"Sending voice message"

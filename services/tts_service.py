@@ -65,18 +65,32 @@ class TTSService:
         return (voice_hint or "").lower().strip() in cls.MALE_VOICE_HINTS
 
     @classmethod
-    def _build_single_speaker_style(cls, style: Optional[str], voice: Optional[str] = None) -> str:
-        """Build an explicit single-speaker directive so Gemini TTS never drifts or roleplays another voice."""
-        if cls._is_male_hint(voice):
+    def _build_single_speaker_style(cls, style: Optional[str], voice: Optional[str] = None, lang: str = "ru") -> str:
+        """Build an explicit single-speaker directive in the target language so TTS never drifts in voice or language."""
+        is_male = cls._is_male_hint(voice)
+        if lang == "ru":
             anchor = (
-                "Single speaker only: maintain the exact same consistent male narrator voice "
-                "throughout the entire audio. Do NOT switch voices, do NOT impersonate other characters."
+                "Один диктор: ровный, естественный мужской голос от начала до конца. Не меняй голос и не переходи на другой язык."
+                if is_male else
+                "Один диктор: живой, естественный, выразительный женский голос (Мия). Озвучь весь текст строго по-русски этим же женским голосом, не меняй голос и не переходи на английский."
+            )
+        elif lang == "uk":
+            anchor = (
+                "Один диктор: рівний чоловічий голос від початку до кінця. Не змінюй голос і не переходь на іншу мову."
+                if is_male else
+                "Один диктор: живий, природний, виразний жіночий голос (Мія). Озвуч увесь текст суворо українською тим самим жіночим голосом."
+            )
+        elif lang == "de":
+            anchor = (
+                "Ein einziger Sprecher: gleichmäßige männliche Stimme, durchgehend auf Deutsch."
+                if is_male else
+                "Eine einzige Sprecherin: natürliche, lebendige weibliche Stimme (Mia), durchgehend auf Deutsch."
             )
         else:
             anchor = (
-                "Single speaker only: young natural expressive female voice (Mia). "
-                "Narrate the ENTIRE text exclusively in this exact female voice. "
-                "Do NOT switch voices, do NOT drop into a male voice, do NOT impersonate characters."
+                "Single speaker only: maintain the exact same consistent male narrator voice throughout the entire audio."
+                if is_male else
+                "Single speaker only: young natural expressive female voice (Mia). Narrate the entire text in this exact female voice."
             )
         return f"{anchor} {style.strip()}" if (style and style.strip()) else anchor
 
@@ -195,7 +209,7 @@ class TTSService:
             return 1.0
         return max(0.5, min(2.0, val))
 
-    async def generate_voice(self, text: str, language: str = "auto", voice: Optional[str] = None, speed: float = 1.0) -> Optional[bytes]:
+    async def generate_voice(self, text: str, language: str = "auto", voice: Optional[str] = None, speed: float = 1.0, instruction: Optional[str] = None) -> Optional[bytes]:
         """
         Generate voice audio bytes in Telegram native OGG/OPUS format through Gemini TTS.
 
@@ -208,19 +222,21 @@ class TTSService:
           * each take is verified by median pitch, and a male take is regenerated.
         Edge-TTS remains only as a last-resort fallback when the gateway is unavailable.
         """
-        clean_text, style = self._extract_stage_directions(text)
+        clean_text, extracted_style = self._extract_stage_directions(text)
         if not clean_text:
             return None
 
         clamped_speed = self.clamp_speed(speed)
-        single_speaker_style = self._build_single_speaker_style(style, voice=voice)
+        detected_lang = self._detect_live_lang(clean_text)
+        custom_instruction = (instruction or "").strip() or (extracted_style or "").strip() or None
+        single_speaker_style = custom_instruction or self._build_single_speaker_style(None, voice=voice, lang=detected_lang)
         is_long = len(clean_text) > self.LONG_TEXT_THRESHOLD
 
         # 1. Long form audio -> Gemini Live: the only path where the requested voice is honoured,
         #    so every chunk is spoken by exactly the same speaker (no male-voice roulette).
         if is_long:
             try:
-                pcm_bytes = await self._generate_live_pcm(clean_text, voice=voice)
+                pcm_bytes = await self._generate_live_pcm(clean_text, voice=voice, instruction=custom_instruction)
                 if pcm_bytes:
                     seconds = len(pcm_bytes) / (24000 * 2)
                     min_seconds = len(clean_text) * self.MIN_SECONDS_PER_CHAR
@@ -395,95 +411,198 @@ class TTSService:
             return raw  # explicit prebuilt voice name, e.g. Aoede
         return self.LIVE_VOICE
 
-    async def _speak_live_chunk(self, text: str, voice_name: str, timeout: float) -> bytes:
-        """Open a Live session, ask it to narrate one chunk verbatim, and collect the PCM."""
+    @staticmethod
+    def _detect_live_lang(text: str) -> str:
+        cyr = len(re.findall(r"[а-яёА-ЯЁіІїЇєЄґҐ]", text))
+        lat = len(re.findall(r"[a-zA-Z]", text))
+        if cyr > 0 and cyr >= lat * 0.5:
+            return "uk" if any(ch in "іїєґІЇЄҐ" for ch in text) else "ru"
+        if lat > 0 and (re.search(r"[äöüßÄÖÜ]", text) or len(set(re.findall(r"[a-zA-ZäöüßÄÖÜ]+", text.lower())) & {"der", "die", "das", "und", "ich", "nicht"}) >= 2):
+            return "de"
+        return "en"
+
+    @staticmethod
+    def _live_narrator_instruction(lang: str, strict: bool = False, custom_instruction: Optional[str] = None) -> str:
+        prompts = {
+            "ru": (
+                "Ты — русскоязычный диктор озвучки. Читай текст пользователя вслух строго "
+                "на русском языке, слово в слово, с естественной тёплой интонацией. "
+                "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО переводить текст, отвечать на него, добавлять свои "
+                "комментарии или переходить на английский язык и английский акцент. "
+                "Даже если в тексте встречаются отдельные иностранные названия, бренды или домены, "
+                "произноси их естественно внутри русской речи и немедленно продолжай по-русски. "
+                "Говори одним и тем же женским голосом от начала до конца, не изображай других персонажей."
+            ),
+            "uk": (
+                "Ти — україномовний диктор озвучування. Читай текст користувача вголос суворо "
+                "українською мовою, слово в слово, з природною теплою інтонацією. "
+                "КАТЕГОРИЧНО ЗАБОРОНЕНО перекладати текст, відповідати на нього, додавати коментарі "
+                "або переходити на англійську мову чи англійський акцент. "
+                "Говори одним і тим самим голосом від початку до кінця."
+            ),
+            "de": (
+                "Du bist ein deutschsprachiger Sprecher. Lies den Text des Benutzers laut, wortwörtlich "
+                "und ausschließlich auf Deutsch mit natürlicher Betonung vor. "
+                "Es ist streng verboten, ins Englische zu wechseln oder zu übersetzen. "
+                "Behalte durchgehend dieselbe Stimme bei."
+            ),
+            "en": (
+                "You are a voice narrator. Read the user's text aloud verbatim "
+                "word-for-word with natural warmth and expression. "
+                "Do not add, translate, summarize or change any words. "
+                "Never switch to another voice or impersonate other speakers."
+            ),
+        }
+        strict_suffix = {
+            "ru": " ВНИМАНИЕ: читай СТРОГО ПО-РУССКИ, без единого лишнего английского слова и без английского акцента!",
+            "uk": " УВАГА: читай СУВОРО УКРАЇНСЬКОЮ, без жодного зайвого англійського слова!",
+            "de": " ACHTUNG: Lies AUSSCHLIESSLICH AUF DEUTSCH, kein Wechsel ins Englische!",
+            "en": "",
+        }
+        base = prompts.get(lang, prompts["en"])
+        extra = (custom_instruction or "").strip()
+        if extra:
+            # If Mia wrote her own instruction in the target language (or a custom language like fr/es),
+            # use it directly as the primary instruction; skip foreign English boilerplate on Cyrillic text.
+            cyr_ex = len(re.findall(r"[а-яёА-ЯЁіІїЇєЄґҐ]", extra))
+            lat_ex = len(re.findall(r"[a-zA-Z]", extra))
+            if lang in ("ru", "uk") and lat_ex > cyr_ex:
+                combined = base
+            else:
+                # Ensure verbatim narration guard is present while letting Mia's instruction lead
+                if len(extra) >= 40:
+                    combined = extra
+                else:
+                    combined = f"{extra} {base}"
+        else:
+            combined = base
+        return combined + (strict_suffix.get(lang, "") if strict else "")
+
+    @staticmethod
+    def _check_live_language_drift(input_text: str, transcript: str, target_lang: str) -> Optional[str]:
+        if not transcript or not transcript.strip() or target_lang == "en":
+            return None
+        in_cyr = len(re.findall(r"[а-яёА-ЯЁіІїЇєЄґҐ]", input_text))
+        in_lat = len(re.findall(r"[a-zA-Z]", input_text))
+        in_letters = in_cyr + in_lat
+        out_cyr = len(re.findall(r"[а-яёА-ЯЁіІїЇєЄґҐ]", transcript))
+        out_lat = len(re.findall(r"[a-zA-Z]", transcript))
+        out_letters = out_cyr + out_lat
+        if out_letters < 8:
+            return None
+        en_stops = {"the", "and", "that", "this", "with", "from", "have", "here", "sure", "okay", "hello", "today", "they", "what", "your", "about", "there", "which"}
+        in_words = set(re.findall(r"[a-zA-Z]+", input_text.lower()))
+        leaked_en = [w for w in re.findall(r"[a-zA-Z]+", transcript.lower()) if w in en_stops and w not in in_words]
+        if target_lang in ("ru", "uk") and in_letters >= 8 and (in_cyr / in_letters) >= 0.65:
+            in_lat_ratio = in_lat / in_letters
+            out_lat_ratio = out_lat / out_letters
+            if out_lat_ratio > max(0.18, in_lat_ratio + 0.10):
+                return f"latin ratio jumped {in_lat_ratio:.0%} -> {out_lat_ratio:.0%}"
+            if len(set(leaked_en)) >= 2:
+                return f"unexpected English words: {sorted(set(leaked_en))[:5]}"
+        elif target_lang == "de" and len(set(leaked_en)) >= 3:
+            return f"unexpected English words in German: {sorted(set(leaked_en))[:5]}"
+        return None
+
+    async def _speak_live_chunk(self, text: str, voice_name: str, timeout: float, instruction: Optional[str] = None) -> bytes:
+        """Open a Live session, ask it to narrate one chunk verbatim in its native language, and verify no English drift."""
         import base64
         import json
 
         import websockets
 
-        setup = {
-            "setup": {
-                "model": f"models/{self.LIVE_MODEL}",
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
+        target_lang = self._detect_live_lang(text)
+        last_drift = ""
+        for attempt in range(3):
+            setup = {
+                "setup": {
+                    "model": f"models/{self.LIVE_MODEL}",
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
+                        },
+                        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
                     },
-                    "thinkingConfig": {"thinkingLevel": "MINIMAL"},
-                },
-                "systemInstruction": {
-                    "parts": [{
-                        "text": (
-                            "You are a voice narrator. Read the user's text aloud verbatim "
-                            "word-for-word with natural warmth and expression. "
-                            "Do not add, translate, summarize or change any words. "
-                            "Never switch to another voice or impersonate other speakers."
-                        )
-                    }]
-                },
-                "outputAudioTranscription": {},
-            }
-        }
-
-        pcm_parts: list[bytes] = []
-        ws = await websockets.connect(
-            self._live_ws_url(),
-            additional_headers={"x-goog-api-key": self.api_key},
-            open_timeout=20,
-            max_size=None,
-        )
-        try:
-            await ws.send(json.dumps(setup))
-            first = json.loads(await asyncio.wait_for(ws.recv(), timeout=20.0))
-            if "error" in first:
-                raise Exception(f"Live setup failed: {first['error']}")
-
-            await ws.send(json.dumps({
-                "clientContent": {
-                    "turns": [{"role": "user", "parts": [{"text": text}]}],
-                    "turnComplete": True,
+                    "systemInstruction": {
+                        "parts": [{"text": self._live_narrator_instruction(target_lang, strict=(attempt > 0), custom_instruction=instruction)}]
+                    },
+                    "outputAudioTranscription": {},
                 }
-            }))
+            }
 
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + timeout
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise Exception(f"Live narration timed out after {timeout:.0f}s")
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    raise Exception(f"Live narration stalled after {timeout:.0f}s")
-                msg = json.loads(raw)
-                if "error" in msg:
-                    raise Exception(f"Live error: {msg['error']}")
-                server = msg.get("serverContent") or {}
-                for part in (server.get("modelTurn") or {}).get("parts", []):
-                    data = part.get("inlineData", {}).get("data")
-                    if data:
-                        pcm_parts.append(base64.b64decode(data))
-                if server.get("turnComplete"):
-                    break
-        finally:
+            pcm_parts: list[bytes] = []
+            transcripts: list[str] = []
+            ws = await websockets.connect(
+                self._live_ws_url(),
+                additional_headers={"x-goog-api-key": self.api_key},
+                open_timeout=20,
+                max_size=None,
+            )
             try:
-                await ws.close()
-            except Exception:
-                pass
+                await ws.send(json.dumps(setup, ensure_ascii=False))
+                first = json.loads(await asyncio.wait_for(ws.recv(), timeout=20.0))
+                if "error" in first:
+                    raise Exception(f"Live setup failed: {first['error']}")
 
-        return b"".join(pcm_parts)
+                await ws.send(json.dumps({
+                    "clientContent": {
+                        "turns": [{"role": "user", "parts": [{"text": text}]}],
+                        "turnComplete": True,
+                    }
+                }, ensure_ascii=False))
 
-    async def _generate_live_pcm(self, text: str, voice: Optional[str] = None) -> bytes:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise Exception(f"Live narration timed out after {timeout:.0f}s")
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        raise Exception(f"Live narration stalled after {timeout:.0f}s")
+                    msg = json.loads(raw)
+                    if "error" in msg:
+                        raise Exception(f"Live error: {msg['error']}")
+                    server = msg.get("serverContent") or {}
+                    ot = server.get("outputTranscription") or {}
+                    if isinstance(ot, dict) and ot.get("text"):
+                        transcripts.append(str(ot["text"]))
+                    for part in (server.get("modelTurn") or {}).get("parts", []):
+                        data = part.get("inlineData", {}).get("data")
+                        if data:
+                            pcm_parts.append(base64.b64decode(data))
+                    if server.get("turnComplete"):
+                        break
+            finally:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+            pcm_bytes = b"".join(pcm_parts)
+            spoken = "".join(transcripts).strip()
+            drift = self._check_live_language_drift(text, spoken, target_lang)
+            if drift is None:
+                return pcm_bytes
+            last_drift = drift
+            logger.warning(
+                f"⚠️ Live chunk drifted into English (attempt {attempt + 1}/3, lang={target_lang}): {drift} | {spoken[:160]!r}"
+            )
+
+        raise Exception(f"Live narration drifted from {target_lang} into English after 3 attempts ({last_drift})")
+
+    async def _generate_live_pcm(self, text: str, voice: Optional[str] = None, instruction: Optional[str] = None) -> bytes:
         """Narrate the whole script with one fixed Live voice, chunk by chunk."""
         voice_name = self._live_voice_name(voice)
         pieces = self._split_text_into_chunks(text, max_len=self.LIVE_CHUNK_CHARS)
-        logger.info(f"🎙️ Gemini Live narration: {len(pieces)} chunk(s), voice={voice_name}")
+        logger.info(f"🎙️ Gemini Live narration: {len(pieces)} chunk(s), voice={voice_name}, custom_instruction={bool(instruction)}")
         silence_gap = b"\x00" * int(24000 * 2 * 0.15)
         pcm_parts: list[bytes] = []
         for idx, piece in enumerate(pieces, start=1):
             timeout = max(120.0, len(piece) * 0.4)
-            pcm = await self._speak_live_chunk(piece, voice_name, timeout)
+            pcm = await self._speak_live_chunk(piece, voice_name, timeout, instruction=instruction)
             if not pcm:
                 raise Exception(f"Empty Live audio for chunk {idx}/{len(pieces)}")
             logger.info(
@@ -517,6 +636,8 @@ class TTSService:
                 }
             }
         }
+        if style:
+            body["systemInstruction"] = {"parts": [{"text": style}]}
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
             resp = await client.post(url, json=body, headers=headers)

@@ -875,6 +875,7 @@ class AIService:
                             
                         elif call.name == ToolName.SEND_VOICE.value:
                             text_to_speak = args.get("text_to_speak") or ""
+                            instruction = (args.get("instruction") or "").strip()
                             language = args.get("language") or "auto"
                             voice = args.get("voice")
                             try:
@@ -886,7 +887,13 @@ class AIService:
                             tts = get_tts_service()
 
                             try:
-                                audio_bytes = await tts.generate_voice(text_to_speak, language=language, voice=voice, speed=speed)
+                                audio_bytes = await tts.generate_voice(
+                                    text_to_speak,
+                                    language=language,
+                                    voice=voice,
+                                    speed=speed,
+                                    instruction=instruction or None,
+                                )
                                 if audio_bytes:
                                     # Keep detached copy so binary _audio_bytes is NEVER serialized into current_contents!
                                     detached_args = dict(args)
