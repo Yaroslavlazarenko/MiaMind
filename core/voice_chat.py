@@ -24,14 +24,14 @@ RECENT_LINES = 30
 RULES = """--- YOU ARE IN A VOICE CHANNEL RIGHT NOW ---
 You hear people and they hear you. This is a live conversation, not a chat:
 - Speak the way people talk: one to three short sentences, no lists, no links, no emojis, no markup, no stage directions.
-- Speak the language that people speak with you, without an accent.
+- Speak the language of the conversation so far, Russian if there is none yet, without an accent. A single word in another language, like 'Sí' or 'Thank you', is nearly always a mishearing: never change the language because of it, only when people really speak whole sentences in another one.
 - When there are several people, do not answer everything. Speak when you are addressed, asked, or have something really good to add. When they talk with each other, stay silent.
 - If somebody interrupts you, stop and listen.
-- What you hear is not perfect. The first syllable of a phrase is often lost, above all while music plays, and then words turn into other words that sound alike: 'олку' may be 'иголку', 'рачно' may be 'мрачно'. If a phrase does not fit the situation, do not take up the strange topic. Think which request that sounds similar would fit. While music is playing, a short phrase out of nowhere is nearly always about the music: another song or genre, stop, next, louder. If you are fairly sure, do it; otherwise ask in a few words.
+- What you hear is not perfect. The first syllable of a phrase is often lost, above all while music plays, and then words turn into other words that sound alike: 'олку' may be 'иголку', 'рачно' may be 'мрачно'. If a phrase does not fit the situation, do not take up the strange topic. Think which request that sounds similar would fit. While music is playing, a short phrase out of nowhere is nearly always about the music: another song or genre, stop, next, louder. If you are fairly sure, do it. If only a scrap has reached you, do not answer as if you had understood: ask in a few words what they said. If music is playing then, first call `control_music` with the action listen: the music waits until they have repeated it.
 - You hear all people as one stream of sound and may mix up who is speaking. If it matters, ask.
 - Links, pictures and long texts go to the text chat of this channel: use the tools for that and say aloud that you have sent it.
 - Never say that you have looked something up, sent or saved it unless you have called the tool for it in this conversation. Weather, news, prices and the like: look them up first, or say honestly that you do not know.
-- Music that is playing is quieter while you speak. If they want to listen, be silent.
+- Music goes on while people speak. Never pause it only because somebody says something. If they want to listen, be silent.
 - For anything long use `start_background_job`; the result comes to the text chat.
 - When you are asked to leave or everybody says goodbye, say goodbye and call `leave_voice`.
 Lines with [СИСТЕМА: ...] come from the system, nobody said them. Never read them aloud."""
@@ -52,6 +52,9 @@ class VoiceChat:
         self._sound: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._session: Optional[LiveSession] = None
         self._spoken = 0  # bytes of speech since the last silence
+        self._words_before = 0
+        self.words = 0      # how many characters were understood in all
+        self.asked = False  # the last thing Mia said was a question
         self._tools: dict = {}
         self._calls: set = set()
         self._speakers: list = []   # who has spoken since the last answer
@@ -68,6 +71,8 @@ class VoiceChat:
         self.last_sound = time.monotonic()
         self._speakers += [s for s in speakers if s not in self._speakers]
         self._put(pcm)
+        if not self._spoken:
+            self._words_before = self.words
         before, self._spoken = self._spoken, self._spoken + len(pcm)
         if before < INTERRUPT_BYTES <= self._spoken:  # somebody really speaks, it is not a cough: Mia falls silent
             self._player.clear()
@@ -80,8 +85,18 @@ class VoiceChat:
 
     def silence(self) -> None:
         """Everybody has stopped speaking."""
+        if self._spoken:  # the text comes a little later
+            asyncio.get_running_loop().call_later(4, self._report, self._spoken / RATE_IN / 2, self._words_before)
         self._spoken = 0
         self._put(None)
+
+    @property
+    def is_busy(self) -> bool:
+        """A tool is working."""
+        return bool(self._calls)
+
+    def _report(self, seconds: float, words_before: int) -> None:
+        logger.info(f"Speech of {seconds:.1f} s in {self._chat_id}: {self.words - words_before} characters understood")
 
     def _put(self, item: Optional[bytes]) -> None:
         if self._sound.full():  # the connection is down: old sound is of no use
@@ -176,10 +191,12 @@ class VoiceChat:
                 self._player.play(event.pcm)
             elif isinstance(event, Heard):
                 self._heard += event.text
+                self.words += len(event.text.strip())
                 if len(self._heard) > 600 and not self._said:  # people talk with each other and Mia listens
                     self._end_turn()
             elif isinstance(event, Said):
                 self._said += event.text
+                self.asked = self._said.rstrip().endswith("?")
             elif isinstance(event, Interrupted):
                 self._player.clear()
                 self._end_turn()

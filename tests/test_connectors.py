@@ -190,7 +190,7 @@ def test_music_aloud(monkeypatch):
             return {"playing": self.songs[0][0] if self.songs else None}
 
         def __getattr__(self, name):
-            return lambda *args: self.done.append((name, *args))
+            return lambda *args: self.done.append((name, *args)) or True
 
     async def download(track_id=None, query=None, as_mp3=True):
         await asyncio.sleep(0.1 if query == "slow" else 0)
@@ -207,12 +207,15 @@ def test_music_aloud(monkeypatch):
         assert "join_voice" in (await call("play_music", query="a"))["error"] and "error" in await call("control_music", action="stop")
         assert await jukebox.prompt(ctx) == ""
         stages.append(stage)
-        assert (await call("play_music", query="a"))["status"] == "Playing now" and "before it: 1" in (await call("play_music", query="b"))["status"]
+        assert (await call("play_music", query="a"))["status"] == "Playing now" and "before it: 1" in (await call("play_music", query="b", queue=True))["status"]
         assert "error" in await call("play_music", query="nothing") and "Playing now: a" in await jukebox.prompt(ctx)
         first = asyncio.create_task(call("play_music", query="slow"))
         await asyncio.sleep(0.02)
-        await call("play_music", query="c", at_once=True)  # "no, I meant c"
+        await call("play_music", query="c")  # "no, I meant c"
         assert "dropped" in (await first)["status"] and stage.songs[2:] == [("c", True)]
+        await asyncio.gather(call("play_music", query="slow"), call("play_music", query="d", queue=True))
+        assert stage.songs[3:] == [("slow", True), ("d", False)]  # in the order of the requests
+        assert "waits" in (await call("control_music", action="listen"))["status"] and stage.done.pop() == ("listen",)
         for action in ("skip", "repeat_on", "status"):
             await call("control_music", action=action)
         assert "error" in await call("control_music", action="volume") and "error" in await call("control_music", action="dance")

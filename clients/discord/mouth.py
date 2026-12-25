@@ -1,6 +1,7 @@
-"""Everything that is heard from Mia in a voice channel: her speech, and music that gets quieter while somebody speaks."""
+"""Everything that is heard from Mia in a voice channel: her speech and music."""
 import logging
 import threading
+import time
 from collections import deque
 from typing import Any, Optional
 
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 FRAME = discord.opus.Encoder.FRAME_SIZE  # 20 ms, 48 kHz stereo
 MAX_QUEUE = 50
 VOLUME = 40        # percent; songs are mastered much louder than a voice
-UNDER_SPEECH = 0.3  # what is left of the music while somebody speaks
+UNDER_SPEECH = 0.3  # what is left of the music while Mia speaks
 # With error correction, which discord.py switches on by itself, Opus treats everything as speech and spoils music
 CODEC = {"application": "audio", "fec": False, "expected_packet_loss": 0.01}
 FADE = 0.15        # how much of the way to the new loudness is made in one frame
@@ -45,7 +46,8 @@ class Mouth(discord.AudioSource, Stage):
         self._source: Any = None      # the opened first song
         self._paused = self._repeat = self._closed = False
         self._volume, self._gain = VOLUME, 0.0
-        self.listening = False  # people are speaking: less music gets into their microphones
+        self.held = False        # the music waits because Mia has not understood somebody
+        self.listen_from = 0.0   # not before this time: it did not help the last time
 
     # --- speech ---
 
@@ -91,6 +93,18 @@ class Mouth(discord.AudioSource, Stage):
         self._paused = False
         self._start()
 
+    def listen(self) -> bool:
+        if time.monotonic() < self.listen_from:
+            return False
+        self.held = True
+        return True
+
+    def go_on(self) -> None:
+        """After `listen`."""
+        with self._lock:
+            self.held, self._gain = False, 0.0  # it comes back softly
+        self._start()
+
     def skip(self) -> None:
         with self._lock:
             self._close_song()
@@ -130,7 +144,7 @@ class Mouth(discord.AudioSource, Stage):
 
     def _music(self) -> bytes:
         """The next frame of the song, or of the one after it."""
-        while self._songs and not self._paused:
+        while self._songs and not (self._paused or self.held):
             song = self._songs[0]
             opened = self._source is None
             try:
@@ -159,7 +173,7 @@ class Mouth(discord.AudioSource, Stage):
     def _ended(self, error: Optional[Exception]) -> None:
         if error:
             logger.error(f"Could not play sound: {error!r}")
-        elif self._sound or self.has_music:  # more came at the very last moment
+        elif self._sound or (self.has_music and not self.held):  # more came at the very last moment
             self._connection.loop.call_soon_threadsafe(self._start)
 
     def read(self) -> bytes:
@@ -173,7 +187,7 @@ class Mouth(discord.AudioSource, Stage):
             self._waited = 0
             if not music:
                 return speech.ljust(FRAME, b"\0")
-            wanted = self._volume / 100 * (UNDER_SPEECH if speech or self.listening else 1)
+            wanted = self._volume / 100 * (UNDER_SPEECH if speech else 1)
             self._gain += (wanted - self._gain) * FADE
             mixed = np.frombuffer(music.ljust(FRAME, b"\0"), dtype=np.int16) * self._gain
             if speech:

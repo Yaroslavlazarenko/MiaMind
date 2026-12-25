@@ -68,6 +68,11 @@ class Stage(ABC):
         """Play a song after the others, or instead of the present one. Returns how many are before it."""
 
     @abstractmethod
+    def listen(self) -> bool:
+        """Let the music wait until somebody has repeated what Mia did not understand; it goes on by itself.
+        False if that was no use a moment ago."""
+
+    @abstractmethod
     def pause(self) -> None: ...
 
     @abstractmethod

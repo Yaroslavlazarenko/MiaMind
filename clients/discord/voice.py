@@ -19,8 +19,42 @@ TAIL_SECONDS = 0.8           # silence after speech before it counts as finished
 ALONE_SECONDS = 60           # nobody else is in the channel
 QUIET_SECONDS = 20 * 60      # nobody says anything
 KEYS_SECONDS = 8             # to agree on the keys; a greeting before that would be lost
+LISTEN_AGAIN_SECONDS = 60    # after the music has waited for nothing
+BUSY_SECONDS = 20            # the music does not wait longer for a tool
 RESTART = "you were restarted for technical reasons; nobody sent you away"
 LOST_SECONDS = 45            # the connection is gone, or somebody has thrown Mia out
+
+
+class Patience:
+    """Lets the music go on after Mia has stopped it to hear somebody better."""
+
+    def __init__(self, mouth: Mouth, chat: VoiceChat):
+        self._mouth, self._chat = mouth, chat
+        self._waiting = self._answered = False
+        self._words, self._last, self._spoke_at = 0, 0.0, 0.0
+
+    def step(self, now: float, speaking: bool) -> None:
+        """Again and again. `speaking`: sound of people is coming in."""
+        if not self._mouth.held:
+            self._waiting = False
+            return
+        if not self._waiting:
+            self._waiting, self._answered = True, False
+            self._words, self._last, self._spoke_at = self._chat.words, now, now
+        understood = self._chat.words != self._words
+        if speaking:
+            self._answered, self._last, self._spoke_at = False, now, now
+        elif not self._mouth.is_empty:
+            self._answered, self._last = understood, now  # before that it is her question
+        elif self._chat.is_busy and now - self._spoke_at < BUSY_SECONDS:  # she looks for a song or the like
+            self._last = now
+        if now - self._last <= (1 if self._answered and not self._chat.asked else 4 if understood else 8):
+            return
+        if not understood:
+            logger.info("The music waited, but nobody said a word")
+            self._mouth.listen_from = now + LISTEN_AGAIN_SECONDS
+        self._waiting = False
+        self._mouth.go_on()
 
 
 class Call:
@@ -69,6 +103,7 @@ class Call:
 
     async def _pass_sound(self, talking: asyncio.Task) -> None:
         samples = int(RATE * PIECE_SECONDS)
+        patience = Patience(self.mouth, self.chat)
         now = time.monotonic()
         spoke_at, company_at, connected_at, quiet_since, next_at, left_at = 0.0, now, now, now, now, 0.0
         while not talking.done():
@@ -77,7 +112,7 @@ class Call:
             now = time.monotonic()
             next_at = max(next_at, now - 0.5)  # after a hiccup do not hurry through everything that was missed
             sound, speakers = self.connection.take(samples)
-            self.mouth.listening = bool(speakers)
+            patience.step(now, bool(speakers))
             if sound:
                 if not spoke_at:
                     self.chat.quiet(bytes(int(RATE * LEAD_SECONDS) * 2))

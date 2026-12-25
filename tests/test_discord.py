@@ -159,9 +159,12 @@ def test_music(tmp_path):
     m.play(bytes(24000))  # half a second of speech, silent here to measure the music
     assert max(f.max() for f in speaker.frames(24)[-5:]) < loud * 0.4
     speaker.frames(10)
-    m.listening = True
-    assert speaker.frames(20)[-1].max() < loud * 0.4
-    m.listening = False
+    assert m.listen()
+    assert speaker.frames(100)[-1].max() == 0 and not speaker.is_playing() and m.has_music and not m.status()["paused"]
+    m.play(bytes(24000))  # Mia can answer meanwhile
+    assert speaker.frames(20)[-1].max() == 0
+    m.go_on()
+    assert speaker.frames(60)[-1].max() > 6000
     m.pause()
     assert speaker.frames(100)[-1].max() == 0 and not speaker.is_playing() and not m.has_music
     m.resume()
@@ -186,10 +189,34 @@ def test_music(tmp_path):
     assert m._source is None and not m.has_music
 
 
+def test_music_waits_until_mia_has_understood():
+    m, chat = NS(held=False, is_empty=True, listen_from=0.0), NS(words=5, asked=False, is_busy=False)
+    m.go_on = lambda: setattr(m, "held", False)
+    patience, now = voice.Patience(m, chat), 100.0
+
+    def go(seconds, speaking=False, she=False):
+        nonlocal now
+        m.is_empty = not she
+        for _ in range(round(seconds / voice.PIECE_SECONDS)):
+            now += voice.PIECE_SECONDS
+            patience.step(now, speaking)
+        return m.held
+    assert not go(5, speaking=True)  # speech alone does not stop the music
+    m.held = True
+    assert go(2, she=True) and go(6) and go(2, speaking=True)  # "what did you say?", and somebody repeats it
+    chat.words, chat.is_busy = 20, True
+    assert go(8)
+    chat.is_busy = False
+    assert go(2, she=True) and go(0.8) and not go(0.5) and not m.listen_from
+    m.held = True
+    assert go(7) and not go(2) and m.listen_from > now  # nobody has said a word
+
+
 @needs_mongo
 def test_call_passes_sound_and_ends(monkeypatch):
     class Talk:
         last_sound = time.monotonic()
+        words, asked, is_busy = 0, False, False
 
         def __init__(self, *_):
             self.log = []
