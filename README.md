@@ -10,7 +10,7 @@ clients/      telegram/, discord/, console.py where Mia talks
 core/         mia.py, agent.py, scheduler.py  how she thinks and remembers
    │
 connectors/   memory, tasks, music, mcp, …   what she can do
-providers/    gemini, openai, anthropic      which model she uses
+providers/    gemini, openai, anthropic      which model she uses, for text and for live speech
 ```
 
 The core knows nothing about Telegram, about particular tools or about a particular model. A test (`tests/test_structure.py`) keeps it that way.
@@ -20,6 +20,7 @@ The core knows nothing about Telegram, about particular tools or about a particu
 | a place to talk: WhatsApp, a website | a `ChatClient` in `clients/` | `clients/console.py` |
 | a tool | a method with `@tool` in a `Connector` in `connectors/` | `connectors/tasks.py` |
 | a model service | an `LLMProvider` in `providers/` | `providers/openai.py` |
+| a model for spoken conversations | a `LiveModel` in `providers/` | `providers/live.py` |
 
 ## What she can do
 
@@ -27,12 +28,13 @@ The core knows nothing about Telegram, about particular tools or about a particu
 - **Groups without spam.** The light model reads every group message and decides whether Mia should answer.
 - **Memory.** Facts about people, personal notes and the full history, with search by words and dates. A private fact stays in the chat where it was told.
 - **One person, several accounts.** Telegram and Discord accounts of the same person can share the private memory; see below.
-- **Voice channels.** She enters a Discord voice channel, listens and talks through a live model, with her usual tools and memory.
-- **Music on request.** In a voice channel she plays any song she is asked for, aloud or in the chat, with a queue, pause, skip, repeat and volume.
+- **Voice channels.** She enters a Discord voice channel, listens and talks through a live model, with her usual tools and memory. People can interrupt her, and she asks again when she has not understood.
+- **One memory for a server.** In a text channel she knows what was said in the voice channels, and the other way round. What was said in closed channels does not reach open ones.
+- **Music on request.** In a voice channel she finds the song she is asked for and plays it aloud, with a queue, pause, skip, repeat and volume. In a chat she sends it as a file. She composes a new song only when somebody asks for exactly that.
 - **Background work.** Long tasks run beside the chat, and she goes on answering. An answer that takes more than a minute moves to the background by itself.
 - **Long conversations.** Old messages become summaries, recent ones stay word for word.
 - **Media.** Photos, PDF, videos, round videos, stickers and TikTok links. Voice is transcribed with Groq Whisper. Only Gemini watches videos; other models get the speech and a note.
-- **Voice, pictures, music.** Voice messages and drawing need a Gemini key, whichever model does the talking.
+- **Voice and pictures.** Voice messages and drawing need a Gemini key, whichever model does the talking.
 - **Initiative.** Reminders and repeated tasks, her own reading on the web, and sometimes a first message.
 - **MCP.** Tools of any MCP server over HTTP or SSE.
 
@@ -70,7 +72,11 @@ A chat in the terminal, without Telegram: `docker compose exec bot python -m cli
 2. Put it into `.env` as `DISCORD_TOKEN` and run `docker compose up -d`.
 3. Send Mia an invitation to your server, in Telegram for example. She answers with a link to add her, because Discord does not let bots accept ordinary invitations. Somebody with the right to manage the server opens it once.
 
-After that she comes when she is called: "come to the voice channel", or an invitation in another chat. She leaves when she is asked to, after a minute alone, or after 20 minutes of silence. She can also come by herself whenever somebody enters a voice channel; a manager of the server asks her for that, and it is off by default.
+After that she comes to a voice channel when she is called: "come to us", or an invitation in another chat. She leaves when she is asked to, after a minute alone, or after 20 minutes of silence without music. A restart ends the call too. Next time she knows when and why she left. She can also come by herself whenever somebody enters a voice channel; a manager of the server asks her for that, and it is off by default.
+
+Voice channels need `GEMINI_API_KEY`; the model and her voice are `LIVE_MODEL` and `LIVE_VOICE`.
+
+A song that somebody asks for starts at once; say "next" or "after this one" to put it in the queue.
 
 While she is in a channel, everything said there goes to the live model, and the text of the conversation is kept in the history. Tell the people there.
 
@@ -110,6 +116,7 @@ A server that needs files from the chat can mount the volume `gemini_shared_medi
 - **Restart or crash.** Unanswered messages are kept in the database, and Mia answers them after the start.
 - **Hang.** Mia ends herself after two minutes without a sign of life, and Docker starts her again.
 - **Serious errors.** If Mia cannot answer, a key or limit fails, or a client is gone, she writes to `OWNER_CHAT` (your Telegram id), once per problem. Everything else is only in the log.
+- **She does not understand people in a voice channel.** The log says for every phrase how many seconds of speech came in and how many characters were understood. Many short pieces without text mean that the sound is already broken when it arrives. Headphones instead of speakers help, and so does another microphone if Bluetooth headphones switch to call quality. In Discord, lower the threshold of the microphone or use push-to-talk.
 - **Mia cannot start at all.** `scripts/watch.sh BACKUP_DIRECTORY` tells you instead of her; run it every 5 minutes from cron.
 
 ## Tests
