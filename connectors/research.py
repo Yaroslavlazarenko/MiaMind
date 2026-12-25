@@ -18,10 +18,11 @@ class Research(Connector):
         settings = await ctx.db.get_system_settings()
         limit = settings.get("proactive", {}).get("world_memory_max_chars", 8000)
         knowledge = await self._world_memory.get_memory_for_injection(max_chars=limit)
+        rule = "" if ctx.aloud else RULE + "\n\n"
         if not knowledge:
-            return RULE
+            return rule.strip()
         return (
-            f"{RULE}\n\n--- YOUR WORLD KNOWLEDGE (accumulated by your own research) ---\n"
+            f"{rule}--- YOUR WORLD KNOWLEDGE (accumulated by your own research) ---\n"
             "You researched these topics yourself out of curiosity. You can reference this knowledge naturally in conversations, "
             "but don't force it — only bring it up when it's relevant.\n"
             f"{knowledge}\n---")

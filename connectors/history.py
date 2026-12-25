@@ -40,7 +40,7 @@ class History(Connector):
         return ("--- CHATS THAT BELONG TO THIS ONE ---\nYou are the same here and in these chats and remember all of them. People there may have other names than here. "
                 f"The last things that were said there (`search_history` finds older ones):\n{lines}")
 
-    @tool(read_only=True)
+    @tool(read_only=True, in_voice=True)
     async def search_history(self, ctx: Context, query: str, limit: int = 10) -> dict:
         """Search the full permanent chat history for specific keywords or phrases.
         Returns matching messages with their message ID [MsgID: ...] and timestamp [YYYY-MM-DD HH:MM].
@@ -81,7 +81,7 @@ class History(Connector):
             found.reverse()
         return {"history": [_line(m, ctx) for m in found] or ["No history found for this date."]}
 
-    @tool(in_voice=False)
+    @tool
     async def ignore_message(self, ctx: Context, reason: str) -> ToolResult:
         """Call this tool if you realize you shouldn't respond to this message after all (e.g. you searched history and found nothing, or realized the users are talking to each other and you shouldn't intrude). This will silently cancel your response.
         Args:

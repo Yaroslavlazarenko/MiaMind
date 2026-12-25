@@ -82,10 +82,10 @@ class DiscordTools(Connector):
             now += (f" You were in '{last['channel']}' and left it {minutes} minutes ago, because {last['why']}."
                     + (f" This song was playing: {last['song']}." if last.get("song") else "")
                     + " If somebody asks or calls you back, you know this; do not blame them and do not invent another reason.")
-        return (f"--- DISCORD ---\n{now} You can really enter voice channels and talk there: `join_voice`, `leave_voice`. "
+        return (f"--- DISCORD ---\n{now} You can really {'leave it: `leave_voice`' if call else 'enter voice channels and talk there: `join_voice`'}. "
                 "Never say that you have entered or left without calling the tool.")
 
-    @tool(in_voice=False)
+    @tool
     async def join_voice(self, ctx: Context, channel_name: str = "") -> dict:
         """Enter a voice channel of this server and talk there with your voice. Call it when you are asked to come to a voice channel or a call.
         Args:
@@ -109,7 +109,7 @@ class DiscordTools(Connector):
             return {"error": problem}
         return {"result": f"You are in the voice channel {channel.name} now."}
 
-    @tool
+    @tool(in_voice=True)
     async def leave_voice(self, ctx: Context) -> dict:
         """Leave the voice channel. Call it when people ask you to go or the conversation is over."""
         guild = self._client.guild_of(ctx.chat.id)
@@ -129,7 +129,7 @@ class DiscordTools(Connector):
         await self._client.set_comes_by_herself(guild.id, enabled)
         return {"result": "Done. " + ("You come by yourself now." if enabled else "You only come when you are called now.")}
 
-    @tool(in_voice=False)
+    @tool
     async def add_reaction(self, ctx: Context, emoji: str, message_id: Optional[str] = None) -> ToolResult:
         """Add a reaction to a message.
         Args:

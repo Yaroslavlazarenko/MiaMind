@@ -24,21 +24,20 @@ class Jukebox(Connector):
             return ""
         now = stage.status()
         playing = f"Playing now: {now['playing']}." if now["playing"] else "No music is playing."
-        return (f"--- MUSIC IN THE VOICE CHANNEL ---\n{playing} You can play any song aloud with `play_music` and control it with `control_music`. "
-                "`send_music` only sends a file to the text chat.\n"
+        return (f"--- MUSIC IN THE VOICE CHANNEL ---\n{playing} You can play any song aloud with `play_music` and control it with `control_music`.\n"
                 "People want existing music: search and play it with `play_music`, also for a genre, a mood or folk songs. "
-                "`generate_music` makes a new song with a neural network, takes minutes and often fails: only when they say expressly that you should generate or compose something.\n"
+                "Composing a new song with a neural network takes minutes and often fails: only when they say expressly that you should generate or compose something.\n"
                 "Words change nothing, only the tools do: every time people ask for a song, name another one or correct you, call `play_music` in the same turn, "
                 "before you answer. The new song replaces the one that is playing; only if they want it later ('next', 'after this one', 'add to the queue'), use queue=True. "
                 "If they only repeat a request whose song is loading or has just begun, do not call again: say that it is coming.")
 
-    @tool
+    @tool(in_voice=True)
     async def play_music(self, ctx: Context, query: str, track_id: Optional[str] = None, queue: bool = False) -> Union[dict, ToolResult]:
         """Play a song aloud in the voice channel, for everybody there. Call it when somebody asks to put on music, a song or an artist. It starts at once, instead of what is playing now. For several songs call it once for each, from the second one on with queue=True.
-        Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name an artist, a mood or a genre, choose a well-known song yourself and say its title. This is the tool for every wish to hear something, never `generate_music`.
+        Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name an artist, a mood or a genre, choose a well-known song yourself and say its title. This is the tool for every wish to hear something.
         Args:
             query: Always the artist AND the title of one song, e.g. 'Rammstein Du Hast'. Never only an artist. For things without an artist, such as folk songs, the words people would search for on YouTube.
-            track_id: Optional. The exact ID from search_music, if they want a certain version.
+            track_id: Optional. The exact ID of a song that you have found before, if they want a certain version.
             queue: False: now, instead of the song that is loading or playing. True: after it, only if they say so or ask for several songs.
         """
         if not ctx.client or not ctx.client.stage(ctx.chat.id):
@@ -58,7 +57,7 @@ class Jukebox(Connector):
         if not wanted:
             return {"status": f"'{query}' is dropped: another song was asked for instead. Say nothing about it."}
         if not path:
-            return {"error": f"Could not load '{query}'. Try other words, or search_music."}
+            return {"error": f"Could not load '{query}'. Try other words."}
         stage = ctx.client.stage(ctx.chat.id)  # Mia may have left meanwhile
         if not stage:
             return NOT_THERE
@@ -69,7 +68,7 @@ class Jukebox(Connector):
         return ToolResult({"status": f"In the queue, songs before it: {place}" if place else "Playing now", "title": title, "performer": performer,
                            "instruction": "Say at most a few words about it: people want to hear the song."}, silent=True)
 
-    @tool
+    @tool(in_voice=True)
     async def control_music(self, ctx: Context, action: Literal["listen", "pause", "resume", "skip", "stop", "repeat_on", "repeat_off", "volume", "status"],
                             volume: Optional[int] = None) -> Union[dict, ToolResult]:
         """Control the music in the voice channel, or see what is playing and what comes next.

@@ -112,16 +112,21 @@ Settings live in MongoDB and apply to the next message:
 docker compose exec bot python manage.py show
 docker compose exec bot python manage.py set model gemini:gemini-3.8-flash
 docker compose exec -T bot python manage.py set system_instruction - < system_instructions.md
+docker compose exec -T bot python manage.py set voice_instruction - < voice.md
 ```
+
+`voice_instruction` is her character in voice channels. Without it she uses `system_instruction` there too, but rules for writing, such as short messages, make her dull when she speaks.
 
 MCP servers are the setting `mcp_servers_config`, or `MCP_SERVERS_CONFIG` in `.env`:
 
 ```json
 {
-  "search": {"url": "https://mcp.exa.ai/mcp", "headers": {"Authorization": "Bearer YOUR_KEY"}},
+  "search": {"url": "https://mcp.exa.ai/mcp", "headers": {"Authorization": "Bearer YOUR_KEY"}, "voice": ["web_search_exa"]},
   "images": {"url": "http://mcp-images:5173/sse", "type": "sse"}
 }
 ```
+
+In a voice channel Mia has only a few tools, because the live model calls what it sees, asked or not. `voice` names the tools of a server that she also has there. Everything else she does there as a background job.
 
 A server that needs files from the chat can mount the volume `gemini_shared_media` at `/tmp/gemini_media`.
 

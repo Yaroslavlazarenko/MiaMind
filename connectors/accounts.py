@@ -26,7 +26,7 @@ class AccountTools(Connector):
             "Go on naturally with what you talked about there. In groups never mention that these accounts belong together."
             + (f"\nThe last messages there:\n{lines}" if lines else ""))
 
-    @tool(in_voice=False)
+    @tool
     async def link_account(self, ctx: Context, nickname: str, where: str) -> dict:
         """Begin to link another account of the same person, so that your personal memory about them is shared: Telegram with Discord, or two accounts of the same kind.
         Call it when somebody says in a private chat that you know each other already from another account. First ask for the nickname there, if you do not have it.
@@ -43,7 +43,7 @@ class AccountTools(Connector):
         return {"result": "If you know this account, a code is in its private chat with you now. Ask the person to type the code here within 15 minutes. "
                           "If nothing has come: the nickname may be wrong, or that account has never written to you. You do not know which."}
 
-    @tool(in_voice=False)
+    @tool
     async def confirm_account_code(self, ctx: Context, code: str) -> dict:
         """Check the code that the person has typed here after `link_account`.
         Args:
@@ -55,7 +55,7 @@ class AccountTools(Connector):
             return {"error": problem}
         return {"result": "Confirmed: it is the same person. From your next answer on you remember what you talked about there."}
 
-    @tool(in_voice=False)
+    @tool
     async def separate_account(self, ctx: Context) -> dict:
         """Undo the link of this account with the other accounts of the person. Only when they ask for it."""
         if ctx.chat.is_group or not ctx.accounts:

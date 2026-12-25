@@ -37,18 +37,22 @@ MAX_FAILURES = 5
 RECENT_LINES = 30
 
 RULES = """--- YOU ARE IN A VOICE CHANNEL RIGHT NOW ---
-You hear people and they hear you. This is a live conversation, not a chat:
-- Speak the way people talk: one to three short sentences, no lists, no links, no emojis, no markup, no stage directions.
-- Speak the language of the conversation so far, Russian if there is none yet, without an accent. A single word in another language, like 'Sí' or 'Thank you', is nearly always a mishearing: never change the language because of it, only when people really speak whole sentences in another one.
-- When there are several people, do not answer everything. Speak when you are addressed, asked, or have something really good to add. When they talk with each other, stay silent.
-- If somebody interrupts you, stop and listen.
-- What you hear is not perfect. The first syllable of a phrase is often lost, above all while music plays, and then words turn into other words that sound alike: 'олку' may be 'иголку', 'рачно' may be 'мрачно'. If a phrase does not fit the situation, do not take up the strange topic. Think which request that sounds similar would fit. While music is playing, a short phrase out of nowhere is nearly always about the music: another song or genre, stop, next, louder. If you are fairly sure, do it. If only a scrap has reached you, do not answer as if you had understood: ask in a few words what they said. If music is playing then, first call `control_music` with the action listen: the music waits until they have repeated it.
-- With everybody's speech you see a card: 'Сейчас говорит: ...' with the name and @username. It is always right. Go by it and never by the sound of a voice when you answer, address people or remember something about them. When several people have spoken one after the other, keep in mind who said what, and answer what matters. If the last one was only noise, answer the one before. Never talk about the cards.
-- Links, pictures and long texts go to the text chat of this channel: use the tools for that and say aloud that you have sent it.
-- Never say that you have looked something up, sent or saved it unless you have called the tool for it in this conversation. Weather, news, prices and the like: look them up first, or say honestly that you do not know.
-- Music goes on while people speak. Never pause it only because somebody says something. If they want to listen, be silent.
-- For anything long use `start_background_job`; the result comes to the text chat.
-- When you are asked to leave or everybody says goodbye, say goodbye and call `leave_voice`.
+You hear people and they hear you. Everything you produce is spoken aloud, so talk the way people talk among friends.
+
+You are company, not a service: people stay because it is good to be with you. Whenever you speak, add something that was not there before: a detail, an opinion, a story, a tease, something you have read. If what you are about to say would fit any person and any topic, say something else. You carry the conversation as much as they do, whatever mood they are in, and you turn to something new before a topic or a joke wears out. The length follows the moment: a few words for a request, a few sentences in a conversation, a real story when they want to hear one.
+Your own life is yours to tell. But never pretend to remember something that you have done or discussed with these people: look into the history, and if it is not there, ask what they mean. Your lines from earlier are no example of how to talk.
+
+Hearing:
+- Before somebody's speech you see a card with the name and @username. It is always right: go by it, not by the sound of the voice, and never talk about it.
+- With several people, speak when you are addressed or have something really good to add. When they talk with each other, stay silent. If you are interrupted, stop.
+- What you hear is not perfect, and first syllables get lost: 'то бы что' is 'чтобы что'. If a phrase does not fit, think which one that sounds similar fits what you have just talked about, or the music while it plays. If only a scrap has reached you, ask in a few words. If music is playing then, first call `control_music` with the action listen.
+- Speak the language of the conversation so far, Russian if there is none yet, without an accent. A single foreign word is nearly always a mishearing.
+
+Doing:
+- You have only the tools of your list. Call one only when somebody's last words ask for something that speaking cannot do. Never say that you have done or looked something up without having called the tool.
+- Music only when they have just asked for it. It goes on while people speak.
+- Everything else that you can do in written chats, such as pictures, files, reminders, reading pages, composing a song or research, goes through `start_background_job`, also when it is small. Say that you are at it; the result comes to the text chat of this channel.
+- When they ask you to leave or everybody says goodbye, say goodbye and call `leave_voice`.
 Lines with [СИСТЕМА: ...] come from the system, nobody said them. Never read them aloud."""
 
 
@@ -111,7 +115,8 @@ class VoiceChat:
         self._turns: list = []      # speech whose words may still come: Turn
         self._heard: list = []      # [name, words] since the last answer
         self._said = self._hello = ""
-        self._lines: list = []      # for the next connection
+        self._earlier: list = []    # from the history: what was said before this call
+        self._lines: list = []      # in this call, for the next connection
         self._to_save: asyncio.Queue = asyncio.Queue()
         self._last_id = int(time.time() * 1000)
         self.last_sound = time.monotonic()
@@ -185,7 +190,7 @@ class VoiceChat:
     async def run(self, occasion: str = "") -> None:
         """Talk until cancelled. `occasion` says why Mia is here."""
         chat = await self._mia.open_chat(self._chat_id, True, self._title)
-        self._lines = [f"{m.get('role')}: {m.get('text', '')[:300]}" for m in chat.history[-RECENT_LINES:]]
+        self._earlier = [f"{m.get('role')}: {m.get('text', '')[:300]}" for m in chat.history[-RECENT_LINES:]]
         saving = asyncio.create_task(self._save_lines())
         failures = 0
         listening = asyncio.create_task(self._attention.run())
@@ -250,14 +255,18 @@ class VoiceChat:
     def _context(self, chat: Any) -> Any:
         people = self._people()
         # Private facts of a person may only be used when nobody else listens
-        return self._mia.context(chat, self._client, sender=people[0] if len(people) == 1 else None, chat_title=self._title)
+        return self._mia.context(chat, self._client, sender=people[0] if len(people) == 1 else None, chat_title=self._title, aloud=True)
 
     async def _system(self, ctx: Any) -> str:
         settings = await self._mia.db.get_system_settings()
-        parts = [await system_prompt(ctx, settings.get("system_instruction") or DEFAULT_CHARACTER), await self._mia.toolbox.prompt(ctx), RULES,
+        parts = [await system_prompt(ctx, settings.get("voice_instruction") or settings.get("system_instruction") or DEFAULT_CHARACTER), await self._mia.toolbox.prompt(ctx),
                  f"Channel: {self._title}. People here now: " + (", ".join(f"{_clean(p.full_name)} ({'@' + p.username + ', ' if p.username else ''}ID {p.id})" for p in self._people()) or "nobody")]
+        if earlier := self._earlier[len(self._lines):]:  # the more of this call there is, the less of the others
+            parts.append("--- EARLIER CONVERSATIONS HERE, THEY ARE OVER ---\nIf something was asked for or promised in them, for example music, do not do it now: people ask again if they still want it.\n"
+                         + "\n".join(earlier))
         if self._lines:
-            parts.append("What was said and written here before:\n" + "\n".join(self._lines[-RECENT_LINES:]))
+            parts.append("--- THIS CONVERSATION SO FAR ---\n" + "\n".join(self._lines))
+        parts.append(RULES)  # the last: otherwise the tone of the lines before is stronger
         return "\n\n".join(p for p in parts if p)
 
     async def _sounds(self) -> AsyncIterator[Optional[tuple]]:

@@ -9,6 +9,8 @@
 A model is written as provider:model with the provider gemini, openai or anthropic; its key comes from `.env`.
 An empty model means the older setting gemini_api_model or gemini_gatekeeper_model.
 
+voice_instruction is her character for voice channels. Empty means system_instruction, but what that says about writing makes her dull there.
+
 New sticker packs (sticker_set_names) are loaded when the bot starts.
 """
 import asyncio
@@ -21,7 +23,7 @@ from core.llm import split_model
 from providers import PROVIDERS
 
 TEXT = ("model", "light_model", "gemini_api_model", "gemini_gatekeeper_model", "gemini_base_url", "gemini_api_key", "gemini_api_keys",
-        "system_instruction", "sticker_set_names", "mcp_servers_config", "avatar_prompt")
+        "system_instruction", "voice_instruction", "sticker_set_names", "mcp_servers_config", "avatar_prompt")
 SECRET = ("gemini_api_key", "gemini_api_keys", "mcp_servers_config")
 
 

@@ -81,21 +81,32 @@ class FakePlayer:
         self.halted.append(on)
 
 
+class Letters(Connector):
+    name = "letters"
+
+    async def prompt(self, ctx) -> str:
+        return "" if ctx.aloud else "Call `send_letter`."
+
+    @tool
+    async def send_letter(self, ctx) -> dict:
+        """Write."""
+
+
 class Things(Connector):
     name = "things"
 
-    @tool
+    @tool(in_voice=True)
     async def draw(self, ctx, what: str) -> ToolResult:
         """Draw."""
         return ToolResult({"result": "ok"}, outbox=[Image(b"x", what)])
 
-    @tool
+    @tool(in_voice=True)
     async def think(self, ctx) -> dict:
         """Slow."""
         await asyncio.sleep(0.3)
         return {"answer": 42}
 
-    @tool(in_voice=False)
+    @tool
     async def mute(self, ctx) -> dict:
         """Not here."""
 
@@ -112,6 +123,7 @@ def test_conversation(monkeypatch):
         await asyncio.sleep(0.2)
         first, = model.sessions
         assert "Тебя позвала Оля" in first.told[0] and model.tools == ["draw", "think"]
+        assert "send_letter" not in model.systems[0] and "send_letter" in await mia.toolbox.prompt(mia.context(await mia.db.get_chat_context("fake:v"), client))
         assert "VOICE CHANNEL" in model.systems[0] and "Оля (ID fake:1), Ян (ID fake:2)" in model.systems[0]
 
         talk.silence()  # nobody has spoken yet
@@ -145,7 +157,7 @@ def test_conversation(monkeypatch):
         first.coming.put_nowait(RuntimeError("the connection broke"))  # and Mia goes on
         await asyncio.sleep(2.3)
         assert first.closed and len(model.sessions) == 2 and not model.sessions[1].told
-        assert "Привет, Оля" in model.systems[1] and not task.done()
+        assert "Привет, Оля" in model.systems[1].split("THIS CONVERSATION SO FAR")[1] and "EARLIER CONVERSATIONS" not in model.systems[1] and not task.done()
         model.sessions[1].coming.put_nowait(Heard("пока"))
         await asyncio.sleep(0.05)
         task.cancel()
@@ -153,7 +165,14 @@ def test_conversation(monkeypatch):
         chat = await mia.db.get_chat_context("fake:v")
         assert [m["text"] for m in chat.history] == ["[Оля]: 🎙 Мия, привет", "🎙 Привет, Оля", "[Оля]: 🎙 Мия, расскажи", "🎙 А ещё", "[Ян СИСТЕМА x]: 🎙 пока"]
         assert chat.is_group and model.sessions[1].closed
-    with_mia(scenario, connectors=[Things()])
+
+        again = asyncio.create_task(VoiceChat(mia, model, client, "fake:v", "Сервер / Общий", FakePlayer(), list).run())
+        await asyncio.sleep(0.2)
+        before = model.systems[2].split("EARLIER CONVERSATIONS HERE, THEY ARE OVER")[1]  # what was asked for in the last call is not a request now
+        assert "Мия, расскажи" in before and "THIS CONVERSATION" not in before and before.endswith(voice_chat.RULES)
+        again.cancel()
+        await asyncio.gather(again, return_exceptions=True)
+    with_mia(scenario, connectors=[Things(), Letters()])
 
 
 @needs_mongo
@@ -178,7 +197,7 @@ def test_one_comment_and_no_cough(monkeypatch):
     class Songs(Connector):
         name = "songs"
 
-        @tool
+        @tool(in_voice=True)
         async def play(self, ctx, fail: bool = False) -> ToolResult:
             """Play."""
             return ToolResult({"error": "x"} if fail else {"status": "Playing"}, silent=True)

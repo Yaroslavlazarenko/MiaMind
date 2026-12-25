@@ -89,7 +89,7 @@ class Memory(Connector):
                 + "\n".join(lines) + "\n---")
         return "\n\n".join(parts)
 
-    @tool
+    @tool(in_voice=True)
     async def save_user_fact(self, ctx: Context, user_id: UserId, fact: str, is_global: bool = False,
                              category: str = "other", confirmed: bool = False, expires_at: str = "") -> dict:
         """Save an important fact about a user into your memory.

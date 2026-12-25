@@ -14,7 +14,7 @@ class Background(Connector):
                 f"{lines}\nThe results will come as separate messages. Do not start the same thing again. "
                 "If you are asked how it is going, say honestly that you are still working on it.")
 
-    @tool
+    @tool(in_voice=True)
     async def start_background_job(self, ctx: Context, title: str, request: str) -> dict:
         """Do something long in the background while you go on talking: deep research, comparing many sources, a long report, several slow steps in a row.
         Use it whenever the work will clearly take more than a minute. You get the result later and send it as a separate message by yourself.

@@ -49,6 +49,7 @@ class Server:
 
     def __init__(self, name: str, config: dict):
         self.name = name
+        self.in_voice = config.get("voice") or []  # the names of tools for voice channels too
         self._config = config
         self._session: Optional[ClientSession] = None
         self._task: Optional[asyncio.Task] = None
@@ -213,7 +214,7 @@ class MCP(Connector):
     def _tool(self, server: Server, name: str, description: str, schema: dict, prefix: bool) -> Tool:
         shown = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{server.name.lower()}_{name}" if prefix else name)[:64]
         return Tool(ToolSpec(shown, description, schema), partial(self._call, server, name), connector=f"mcp/{server.name}",
-                    in_chat=name not in NOT_IN_CHAT, web=not any(word in name.lower() for word in NOT_WEB))
+                    in_chat=name not in NOT_IN_CHAT, in_voice=name in server.in_voice, web=not any(word in name.lower() for word in NOT_WEB))
 
     @staticmethod
     async def _call(server: Server, name: str, ctx: Context, args: dict) -> ToolResult:

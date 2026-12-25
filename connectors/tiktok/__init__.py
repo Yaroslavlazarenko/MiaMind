@@ -33,7 +33,7 @@ class TikTok(Connector):
         self._service = TikTokService(llm, transcription)
 
     async def prompt(self, ctx: Context) -> str:
-        return RULE
+        return "" if ctx.aloud else RULE
 
     async def enrich(self, ctx: Context, batch: Batch) -> None:
         """Watch the videos behind links in new messages, so that Mia has seen them before she answers."""

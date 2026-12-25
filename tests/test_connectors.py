@@ -154,7 +154,7 @@ def test_mcp_server_is_used_restarted_and_reconnected():
 
     class Settings:
         async def get_system_settings(self):
-            return {"mcp_servers_config": json.dumps({"Web": {"url": "http://127.0.0.1:8765/mcp"}, "Off": {"url": "http://127.0.0.1:1/mcp"}})}
+            return {"mcp_servers_config": json.dumps({"Web": {"url": "http://127.0.0.1:8765/mcp", "voice": ["web_search"]}, "Off": {"url": "http://127.0.0.1:1/mcp"}})}
 
     async def scenario():
         connector = MCP(Config(_env_file=None), Settings())
@@ -174,6 +174,28 @@ def test_mcp_server_is_used_restarted_and_reconnected():
     tools, first, error, _, second, _ = asyncio.run(asyncio.wait_for(scenario(), 40))
     assert first == second == {"result": {"found": "кот"}} and "не сегодня" in error["error"]
     assert tools["web_search"].web and tools["web_search"].in_chat and not tools["ask_gemini"].in_chat
+    assert tools["web_search"].in_voice and not tools["ask_gemini"].in_voice
+
+
+def test_few_tools_in_a_voice_channel():
+    """The live model calls what it sees, asked or not: every tool here has to be worth it."""
+    llm = FakeLLM()
+    made = connectors.create(connectors.Services(Config(_env_file=None, gemini_api_key="k"), None, llm, None, None, Gatekeeper(llm, Toolbox([]))))
+    assert {t.name for c in made if c.name != "mcp" for t in asyncio.run(c.tools()) if t.in_voice} == {
+        "save_user_fact", "search_history", "start_background_job", "play_music", "control_music"}
+
+
+@needs_mongo
+def test_what_she_reads_in_a_voice_channel():
+    async def scenario(mia, client):
+        await mia.db.db["world_memory"].delete_many({})
+        chat = await mia.open_chat("fake:v", True)
+        memory = WorldMemory(mia.db, None)
+        await memory.add_entry("Маяки", "Самый высокий стоит в Джидде.")
+        for aloud in (False, True):
+            text = await Research(memory).prompt(mia.context(chat, client, aloud=aloud))
+            assert "Джидде" in text and ("queue_research_topic" in text) != aloud
+    with_mia(scenario)
 
 
 def test_music_aloud(monkeypatch):

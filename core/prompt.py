@@ -6,6 +6,8 @@ from core.tools import Context
 
 logger = logging.getLogger(__name__)
 
+PRIVACY = """STRICT PRIVACY RULE: You must NEVER share, leak, or gossip about the personal facts, secrets, or preferences of one user with another user. If someone asks you to tell them about another person, politely but firmly refuse to share their private information. You may use facts internally to guide your behavior, but do not expose them to third parties."""
+
 RULES = """--- RULES FOR YOUR ANSWERS ---
 1. Never write mock actions such as "(Голосовое сообщение):" or "*(Отправляет стикер)*" in your text. If you want to do something, call the tool for it; if there is no such tool, just write text.
 2. CRITICAL FORMATTING RULE: Tags like '[MsgID: 42]', '[14:05]', '[Alex]:', '[реакции: ❤]' are INTERNAL SYSTEM METADATA injected by the system to help you understand context. They are INVISIBLE to the user. You must NEVER include '[MsgID: ...]', message IDs, timestamps in square brackets, '[Name]:' prefixes, or reaction tags in YOUR responses. Your response text should look like a normal chat message — just plain text as a human would type it.
@@ -62,4 +64,4 @@ async def system_prompt(ctx: Context, character: str) -> str:
         if ctx.profile.get("avatar"):
             info += f"Visual description of their current Avatar (as seen by you, Mia): \"{ctx.profile['avatar']}\"\n"
         parts.append(info + private)
-    return "\n\n".join(p.strip() for p in parts + [RULES])
+    return "\n\n".join(p.strip() for p in parts + [PRIVACY if ctx.aloud else RULES])  # the rest is about writing

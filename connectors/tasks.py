@@ -9,7 +9,7 @@ class Tasks(Connector):
     name = "tasks"
 
     async def prompt(self, ctx: Context) -> str:
-        tasks = await ctx.db.get_scheduled_tasks(ctx.chat.id)
+        tasks = [] if ctx.aloud else await ctx.db.get_scheduled_tasks(ctx.chat.id)
         if not tasks:
             return ""
         lines = "\n".join(

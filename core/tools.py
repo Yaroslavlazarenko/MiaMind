@@ -93,6 +93,7 @@ class Context:
     chat_title: str = ""
     message_id: Optional[int] = None
     timestamp: str = ""
+    aloud: bool = False  # talking in a voice channel
     # Descriptions of avatars and the like, prepared by the client
     profile: dict = field(default_factory=dict)
 
@@ -125,7 +126,7 @@ class Tool:
     read_only: bool = False  # safe for the gatekeeper, which only looks things up
     web: bool = False        # finds or reads pages, used for Mia's own research
     in_chat: bool = True     # False: too slow for a conversation, only for work in the background
-    in_voice: bool = True    # False: makes no sense while talking aloud
+    in_voice: bool = False   # True: also while talking aloud. Few tools: the live model calls what it sees, asked or not. A background job has them all
 
     @property
     def name(self) -> str:
@@ -193,7 +194,8 @@ class Connector(ABC):
         return self._tools
 
     async def prompt(self, ctx: Context) -> str:
-        """Rules and facts for the system prompt, read before every answer."""
+        """Rules and facts for the system prompt, read before every answer.
+        With `ctx.aloud` no word about tools that are not `in_voice`: the live model calls what it reads about."""
         return ""
 
     async def enrich(self, ctx: Context, batch: Any) -> None:
