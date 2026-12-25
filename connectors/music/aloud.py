@@ -14,6 +14,8 @@ class Jukebox(Connector):
     def __init__(self):
         super().__init__()
         self._service = MusicService()
+        self._loading: dict = {}  # chat id -> the requests that are being loaded, by number
+        self._number = 0
 
     async def prompt(self, ctx: Context) -> str:
         stage = ctx.client.stage(ctx.chat.id) if ctx.client else None
@@ -22,20 +24,33 @@ class Jukebox(Connector):
         now = stage.status()
         playing = f"Playing now: {now['playing']}." if now["playing"] else "No music is playing."
         return (f"--- MUSIC IN THE VOICE CHANNEL ---\n{playing} You can play any song aloud with `play_music` and control it with `control_music`. "
-                "`send_music` only sends a file to the text chat. Never say that music is on, off or changed without calling the tool.")
+                "`send_music` only sends a file to the text chat.\n"
+                "Words change nothing, only the tools do: every time people ask for a song, name another one or correct you, call `play_music` in the same turn, "
+                "before you answer. If they correct or replace the song that is loading or playing ('no, Du Hast', 'I meant ...', 'another one'), use at_once=True.")
 
     @tool
     async def play_music(self, ctx: Context, query: str, track_id: Optional[str] = None, at_once: bool = False) -> dict:
         """Play a song aloud in the voice channel, for everybody there. Call it when somebody asks to put on music, a song or an artist. For several songs call it once for each. If something is playing already, the song waits in the queue.
-        Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name a mood or a genre, choose a fitting well-known song yourself.
+        Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name an artist, a mood or a genre, choose a well-known song yourself and say its title.
         Args:
-            query: Artist and title, e.g. 'Rammstein Du Hast'.
+            query: Always the artist AND the title of one song, e.g. 'Rammstein Du Hast'. Never only an artist.
             track_id: Optional. The exact ID from search_music, if they want a certain version.
-            at_once: True: instead of the song that is playing now. False: after it.
+            at_once: True: instead of the song that is loading or playing now, also when they correct you. False: after it.
         """
         if not ctx.client or not ctx.client.stage(ctx.chat.id):
             return NOT_THERE
-        path, title, performer = await self._service.download_track(track_id=track_id, query=query, as_mp3=False)
+        self._number += 1
+        number, loading = self._number, self._loading.setdefault(ctx.chat.id, set())
+        if at_once:
+            loading.clear()  # what is still being loaded is not wanted any more
+        loading.add(number)
+        try:
+            path, title, performer = await self._service.download_track(track_id=track_id, query=query, as_mp3=False)
+        finally:
+            wanted = number in loading
+            loading.discard(number)
+        if not wanted:
+            return {"status": f"'{query}' is dropped: another song was asked for instead. Say nothing about it."}
         if not path:
             return {"error": f"Could not load '{query}'. Try other words, or search_music."}
         stage = ctx.client.stage(ctx.chat.id)  # Mia may have left meanwhile

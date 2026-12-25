@@ -16,6 +16,8 @@ FRAME = discord.opus.Encoder.FRAME_SIZE  # 20 ms, 48 kHz stereo
 MAX_QUEUE = 50
 VOLUME = 40        # percent; songs are mastered much louder than a voice
 UNDER_SPEECH = 0.3  # what is left of the music while Mia speaks
+# With error correction, which discord.py switches on by itself, Opus treats everything as speech and spoils music
+CODEC = {"application": "audio", "fec": False, "expected_packet_loss": 0.01}
 FADE = 0.15        # how much of the way to the new loudness is made in one frame
 
 
@@ -151,7 +153,7 @@ class Mouth(discord.AudioSource, Stage):
         with self._lock:
             if not self._closed and self._connection.is_connected() and not self._connection.is_playing():
                 self._waited = 0
-                self._connection.play(self, after=self._ended)
+                self._connection.play(self, after=self._ended, **CODEC)
 
     def _ended(self, error: Optional[Exception]) -> None:
         if error:

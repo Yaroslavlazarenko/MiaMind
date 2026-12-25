@@ -193,6 +193,7 @@ def test_music_aloud(monkeypatch):
             return lambda *args: self.done.append((name, *args))
 
     async def download(track_id=None, query=None, as_mp3=True):
+        await asyncio.sleep(0.1 if query == "slow" else 0)
         return ("", "", "") if query == "nothing" else ("/tmp/a.mp3", query, "x")
 
     async def scenario():
@@ -208,6 +209,10 @@ def test_music_aloud(monkeypatch):
         stages.append(stage)
         assert (await call("play_music", query="a"))["status"] == "Playing now" and "before it: 1" in (await call("play_music", query="b"))["status"]
         assert "error" in await call("play_music", query="nothing") and "Playing now: a" in await jukebox.prompt(ctx)
+        first = asyncio.create_task(call("play_music", query="slow"))
+        await asyncio.sleep(0.02)
+        await call("play_music", query="c", at_once=True)  # "no, I meant c"
+        assert "dropped" in (await first)["status"] and stage.songs[2:] == [("c", True)]
         for action in ("skip", "repeat_on", "status"):
             await call("control_music", action=action)
         assert "error" in await call("control_music", action="volume") and "error" in await call("control_music", action="dance")

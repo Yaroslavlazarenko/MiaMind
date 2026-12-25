@@ -124,8 +124,8 @@ class Speaker:
     def is_playing(self):
         return self.source is not None
 
-    def play(self, source, after):
-        self.source, self.after = source, after
+    def play(self, source, after, **codec):
+        self.source, self.after, self.codec = source, after, codec
 
     def frames(self, count):
         found = []
@@ -154,6 +154,8 @@ def test_music(tmp_path):
     assert m.add(song(tmp_path, "one", 4)) == 0 and m.add(song(tmp_path, "two")) == 1
     loud = max(f.max() for f in speaker.frames(40)[-10:])
     assert 7000 < loud < 8500 and m.status()["playing"] == "x - one" and m.status()["next"] == ["x - two"]
+    encoder = Encoder(**{"bitrate": 128, "bandwidth": "full", "signal_type": "auto", **speaker.codec})
+    assert all(encoder.encode(f.tobytes(), 960)[0] >> 3 >= 16 for f in speaker.frames(20))  # the music mode of Opus
     m.play(bytes(24000))  # half a second of speech, silent here to measure the music
     assert max(f.max() for f in speaker.frames(24)[-5:]) < loud * 0.4
     m.pause()
