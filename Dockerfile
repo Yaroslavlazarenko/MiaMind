@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Switch to root for system package installation
 USER 0
-RUN dnf install -y gcc python3-devel xz opus \
+RUN dnf install -y gcc python3-devel xz opus dejavu-sans-fonts \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 

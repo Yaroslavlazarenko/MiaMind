@@ -63,6 +63,7 @@ class ToolResult:
     media_note: str = ""                         # what to tell the model about it
     outbox: list = field(default_factory=list)   # Voice, Image, Audio or ClientAction for the chat
     stop: bool = False                           # end the turn without a text answer
+    silent: bool = False                         # when Mia talks aloud, there is nothing more to say about it
 
 
 @dataclass
@@ -87,6 +88,7 @@ class Context:
     client: Any = None   # core.client.ChatClient
     jobs: Any = None     # core.jobs.Jobs
     accounts: Any = None  # core.accounts.Accounts
+    groups: Any = None    # core.groups.Groups
     sender: Optional[Person] = None  # None when Mia acts on her own, for example on a schedule
     chat_title: str = ""
     message_id: Optional[int] = None
@@ -96,7 +98,11 @@ class Context:
 
     @property
     def nearby(self) -> dict:
-        """Other chats whose history and memory belong here too, as {id: name}, such as the voice channel beside a text channel."""
+        """Other chats whose history and memory belong here too, as {id: name}, such as the voice channel beside a text channel or a linked group."""
+        if not self.chat:
+            return {}
+        if self.groups:
+            return self.groups.nearby(self.client, self.chat.id)
         return self.client.nearby(self.chat.id) if self.client else {}
 
 

@@ -225,7 +225,7 @@ class DiscordClient(ChatClient):
         channel = self.bot.get_channel(_number(chat_id)) if str(chat_id).startswith("discord:") else None
         return getattr(channel, "guild", None)
 
-    def nearby(self, chat_id: Any) -> dict:
+    def nearby(self, chat_id: Any, only_open: bool = False) -> dict:
         """The voice channels of the server for a text channel, and the text channels for a voice channel.
         A closed channel is only known where the same people come in."""
         here = self.bot.get_channel(_number(chat_id)) if str(chat_id).startswith("discord:") else None
@@ -237,7 +237,7 @@ class DiscordClient(ChatClient):
         def known_here(channel: Any) -> bool:
             rights = channel.permissions_for(guild.default_role)
             is_open = rights.view_channel and (rights.connect or not isinstance(channel, discord.VoiceChannel))
-            return is_open or channel.overwrites == here.overwrites
+            return is_open or (not only_open and channel.overwrites == here.overwrites)
         voice = isinstance(here, discord.VoiceChannel)
         return {f"discord:{c.id}": f"{'text' if voice else 'voice'} channel {c.name}"
                 for c in (guild.text_channels if voice else guild.voice_channels) if known_here(c)}
@@ -337,6 +337,11 @@ class DiscordClient(ChatClient):
 
     async def notify(self, chat_id: Any, text: str) -> None:
         await (await self._channel(chat_id)).send(text[:2000])
+
+    async def manages(self, chat_id: Any, person: Any) -> bool:
+        guild = self.guild_of(chat_id)
+        member = await self.member(guild, person) if guild else None
+        return bool(member and member.guild_permissions.manage_guild)
 
     async def can_send(self, chat_id: Any) -> bool:
         try:

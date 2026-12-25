@@ -10,6 +10,7 @@ from core.agent import Agent
 from core.client import Answer, Batch, ChatClient, Incoming, NotAllowed, NotDelivered
 from core.database import ChatContext, DatabaseManager
 from core.gatekeeper import Gatekeeper
+from core.groups import Groups
 from core.inbox import Inbox
 from core.jobs import Jobs
 from core.live import LiveModel
@@ -41,6 +42,7 @@ class Mia:
         self.inbox = Inbox(db)
         self.jobs = Jobs(self)
         self.accounts = Accounts(self)
+        self.groups = Groups(self)
         self.clients: dict = {}
         self._locks: dict = {}
         self._queues: dict = {}   # chat id -> messages that wait for an answer
@@ -64,6 +66,7 @@ class Mia:
 
     async def open_chat(self, chat_id: Any, is_group: bool, title: str = "", person: Optional[Person] = None) -> ChatContext:
         """The chat as it is in the database now; created on the first message."""
+        await self.groups.load()
         if is_group:
             doc = await self.db.get_or_create_group(telegram_chat_id=chat_id, name=title or "Unknown Group")
         else:
@@ -75,7 +78,7 @@ class Mia:
         return await self.db.get_or_create_user(telegram_id=user_id, **names)
 
     def context(self, chat: ChatContext, client: Optional[ChatClient], **details: Any) -> Context:
-        return Context(chat=chat, db=self.db, llm=self.llm, client=client, jobs=self.jobs, accounts=self.accounts, **details)
+        return Context(chat=chat, db=self.db, llm=self.llm, client=client, jobs=self.jobs, accounts=self.accounts, groups=self.groups, **details)
 
     # --- incoming messages ---
 
@@ -93,6 +96,7 @@ class Mia:
 
     async def resume(self) -> None:
         """Answer the messages that a restart left without an answer."""
+        await self.groups.load()  # reminders and voice channels do not open a chat first
         found = await self.inbox.unfinished(list(self.clients))
         if found:
             logger.info(f"Continuing with {len(found)} message(s) from before the restart")

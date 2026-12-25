@@ -123,6 +123,10 @@ class ChatClient(ABC):
         """Send a plain service message, for example to the owner. It is not part of the conversation."""
         raise NotDelivered("This client cannot send service messages")
 
+    async def manages(self, chat_id: Any, person: Any) -> bool:
+        """Whether this Person may decide things for a group."""
+        return False
+
     async def can_send(self, chat_id: Any) -> bool:
         return True
 
@@ -142,8 +146,9 @@ class ChatClient(ABC):
     async def file(self, file_id: str) -> File:
         raise NotDelivered("This client has no files")
 
-    def nearby(self, chat_id: Any) -> dict:
-        """Other chats that everybody here may know about, as {chat id: name}: what was said there belongs to this chat too."""
+    def nearby(self, chat_id: Any, only_open: bool = False) -> dict:
+        """Other chats that everybody here may know about, as {chat id: name}: what was said there belongs to this chat too.
+        `only_open` leaves out those that are closed for others."""
         return {}
 
     def stage(self, chat_id: Any) -> Optional[Stage]:

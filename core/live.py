@@ -48,6 +48,10 @@ class LiveSession(ABC):
         """Somebody starts to speak. Sound only comes between `begin` and `end`."""
 
     @abstractmethod
+    async def see(self, jpeg: bytes) -> None:
+        """A picture between `begin` and `end`. Unlike text it is not answered before the speech is over."""
+
+    @abstractmethod
     async def end(self) -> None:
         """Nobody is speaking any more: now the model may answer."""
 

@@ -166,7 +166,7 @@ class Memory(Connector):
             content: A detailed description of your observation (up to ~500 words). Write naturally, as if keeping a personal diary. Include context, nuances, and anything that would help you understand this person/situation better in future conversations.
         """
         owner = ctx.sender.id if ctx.sender and not ctx.chat.is_group else None
-        await ctx.db.save_auto_memory(ctx.chat.id, owner, topic, content, also=ctx.nearby)
+        await ctx.db.save_auto_memory(ctx.chat.id, owner, topic, content)
         return {"result": f"Memory saved: '{topic}'"}
 
     @tool

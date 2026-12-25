@@ -28,7 +28,9 @@ The core knows nothing about Telegram, about particular tools or about a particu
 - **Groups without spam.** The light model reads every group message and decides whether Mia should answer.
 - **Memory.** Facts about people, personal notes and the full history, with search by words and dates. A private fact stays in the chat where it was told.
 - **One person, several accounts.** Telegram and Discord accounts of the same person can share the private memory; see below.
-- **Voice channels.** She enters a Discord voice channel, listens and talks through a live model, with her usual tools and memory. People can interrupt her, and she asks again when she has not understood.
+- **Knows when she is meant.** In a voice channel a second live session listens and decides after every speech: is it for Mia, is it not, or has the person only paused in the middle of a sentence? She stays silent when people talk with each other, mutter or are on the phone, and waits for the rest of a sentence that breaks off.
+- **Linked groups.** A Telegram group and a Discord channel can share their context; see below.
+- **Voice channels.** She enters a Discord voice channel, listens and talks through a live model, with her usual tools and memory. She always knows who is speaking, also when several people talk at once. People can interrupt her, and she asks again when she has not understood.
 - **One memory for a server.** In a text channel she knows what was said in the voice channels, and the other way round. What was said in closed channels does not reach open ones.
 - **Music on request.** In a voice channel she finds the song she is asked for and plays it aloud, with a queue, pause, skip, repeat and volume. In a chat she sends it as a file. She composes a new song only when somebody asks for exactly that.
 - **Background work.** Long tasks run beside the chat, and she goes on answering. An answer that takes more than a minute moves to the background by itself.
@@ -83,6 +85,21 @@ While she is in a channel, everything said there goes to the live model, and the
 ## One person, several accounts
 
 Tell Mia in a private chat that you know each other from another account and give your username there. She sends a code to that account's private chat, and you type it where you asked. From then on facts, notes and history of these private chats are shared. It works between Telegram and Discord and between two accounts of the same service. Groups never see any of it, and Mia separates the accounts again if you ask.
+
+## Linked groups
+
+A Telegram group and a channel of a Discord server can belong together. So can two groups of the same service.
+
+1. Ask Mia in the first group to link it with another one. She sends you a code in private. In Telegram you have to write to her in private once before that, because bots cannot write first.
+2. Type the code in the other group within 15 minutes, in one message that calls her: "Mia, here is the code ABCD2345".
+
+Only people who manage the group can do this: administrators in Telegram, on Discord those with the right to manage the server. This counts on both sides. An administrator who writes anonymously in Telegram has to write under their own name for it.
+
+From then on Mia knows in each group what was said in the other one: the last messages, the history, her notes and the facts about people. Everybody in one group can ask her about the other one, so tell people there. She does not copy messages between the groups.
+
+- A linked text channel brings the open voice channels of its server with it, and a linked voice channel the open text channels. A closed channel is shared only if you link exactly that one. A thread counts as a channel of its own.
+- A group can have several links. The groups linked with it do not see each other.
+- To undo it, somebody who manages one of the groups asks Mia there to separate it. This removes all links of that group. Every group keeps its own history.
 
 ## Settings
 

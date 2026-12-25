@@ -1,18 +1,16 @@
 """What Mia can do with Discord: from any chat, and in Discord itself."""
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Optional
 
 import discord
 
-from core import clock
 from core.tools import ClientAction, Connector, Context, ToolResult, tool
 
 logger = logging.getLogger(__name__)
 
 INVITE = re.compile(r"(?:discord(?:app)?\.com/invite|discord\.gg)/([\w-]+)", re.I)
-NEARBY_MESSAGES = 24
 CHANNEL = re.compile(r"discord(?:app)?\.com/channels/(\d+)/(\d+)", re.I)
 
 
@@ -85,20 +83,7 @@ class DiscordTools(Connector):
                     + (f" This song was playing: {last['song']}." if last.get("song") else "")
                     + " If somebody asks or calls you back, you know this; do not blame them and do not invent another reason.")
         return (f"--- DISCORD ---\n{now} You can really enter voice channels and talk there: `join_voice`, `leave_voice`. "
-                "Never say that you have entered or left without calling the tool." + await self._elsewhere(ctx))
-
-    @staticmethod
-    async def _elsewhere(ctx: Context) -> str:
-        """What was said lately in the voice channels, for a text channel, and the other way round."""
-        names = ctx.nearby
-        found = await ctx.db.messages.find({
-            "chat_id": {"$in": list(names)}, "date": {"$gt": datetime.utcnow() - timedelta(days=2)}}).sort("date", -1).to_list(NEARBY_MESSAGES)
-        if not found:
-            return ""
-        lines = "\n".join(f"[{names[m['chat_id']]}] [{clock.stamp(m.get('date'))}] {'You' if m.get('role') == 'model' else 'Person'}: "
-                          f"{(m.get('text') or '')[:300]}" for m in reversed(found))
-        return ("\nYou are the same in the voice and text channels of this server and remember all of them. "
-                f"The last things that were said there (`search_history` finds older ones):\n{lines}")
+                "Never say that you have entered or left without calling the tool.")
 
     @tool(in_voice=False)
     async def join_voice(self, ctx: Context, channel_name: str = "") -> dict:
@@ -139,8 +124,7 @@ class DiscordTools(Connector):
             enabled: True: come by yourself. False: only come when called.
         """
         guild = self._client.guild_of(ctx.chat.id)
-        member = await self._client.member(guild, ctx.sender) if guild else None
-        if not member or not member.guild_permissions.manage_guild:
+        if not guild or not await self._client.manages(ctx.chat.id, ctx.sender):
             return {"error": "Only somebody who may manage the server can decide this, in a text channel."}
         await self._client.set_comes_by_herself(guild.id, enabled)
         return {"result": "Done. " + ("You come by yourself now." if enabled else "You only come when you are called now.")}

@@ -8,6 +8,8 @@ from core.tools import Connector, Context, ToolResult, tool
 
 logger = logging.getLogger(__name__)
 
+NEARBY_MESSAGES = 24
+
 
 def _line(message: dict, ctx: Context) -> str:
     when = clock.stamp(message.get("date")) or "Unknown"
@@ -25,6 +27,18 @@ async def _chats(ctx: Context) -> dict:
 
 class History(Connector):
     name = "history"
+
+    async def prompt(self, ctx: Context) -> str:
+        """What was said lately in the chats that belong to this one."""
+        names = ctx.nearby
+        found = names and await ctx.db.messages.find({
+            "chat_id": {"$in": list(names)}, "date": {"$gt": datetime.utcnow() - timedelta(days=2)}}).sort("date", -1).to_list(NEARBY_MESSAGES)
+        if not found:
+            return ""
+        lines = "\n".join(f"[{names[m['chat_id']]}] [{clock.stamp(m.get('date'))}] {'You' if m.get('role') == 'model' else 'Person'}: "
+                          f"{(m.get('text') or '')[:300]}" for m in reversed(found))
+        return ("--- CHATS THAT BELONG TO THIS ONE ---\nYou are the same here and in these chats and remember all of them. People there may have other names than here. "
+                f"The last things that were said there (`search_history` finds older ones):\n{lines}")
 
     @tool(read_only=True)
     async def search_history(self, ctx: Context, query: str, limit: int = 10) -> dict:

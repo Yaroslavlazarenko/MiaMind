@@ -23,6 +23,8 @@ from core.tools import Context
 
 logger = logging.getLogger(__name__)
 
+NOBODY = {1087968824, 136817688, 777000}  # Telegram's own ids for people who write in the name of a group or a channel
+
 
 class TelegramClient(ChatClient):
     name = "telegram"
@@ -90,6 +92,15 @@ class TelegramClient(ChatClient):
 
     async def notify(self, chat_id: Any, text: str) -> None:
         await self.bot.send_message(chat_id, text, parse_mode=None)
+
+    async def manages(self, chat_id: Any, person: Any) -> bool:
+        if person.id in NOBODY:
+            return False
+        try:
+            return (await self.bot.get_chat_member(chat_id=chat_id, user_id=person.id)).status in ("creator", "administrator")
+        except Exception as e:
+            logger.warning(f"Could not see who manages a group: {e!r}")
+            return False
 
     async def can_send(self, chat_id: int) -> bool:
         allowed, until = self._permissions.get(chat_id, (True, 0.0))

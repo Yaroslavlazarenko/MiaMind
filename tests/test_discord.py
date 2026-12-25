@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from discord.opus import Decoder, Encoder
 
-from clients.discord import app, delivery, ears, mouth, tools, voice
+from clients.discord import app, delivery, ears, floor, mouth, tools, voice
 from conftest import needs_mongo, with_mia
 from core.client import Answer, NotAllowed, NotDelivered
 from core.tools import Audio, ClientAction, Image, Person, Voice
@@ -70,9 +70,9 @@ def test_hearing_people(monkeypatch):
     e._on_packet(packet(ears.SILENCE, number=50))
     e._on_packet(packet(b"\x05\x05broken", number=51))
     heard = b""
-    while (piece := e.take(640))[0]:
-        assert piece[1] == [2]
-        heard += piece[0]
+    while pieces := e.take(640)[0]:
+        assert list(pieces) == [2]
+        heard += pieces[2]
     assert e.counts['heard'] == len(frames) and e.is_secure
     assert len(heard) == 0.4 * 16000 * 2 and e._people == {7: 2}
     wave = np.frombuffer(heard, dtype=np.int16)[2000:]
@@ -84,15 +84,39 @@ def test_encryption_library_fits():
     assert discord.__version__ != "2.7.1" or not hasattr(ears.davey.DaveSession, "execute_transition")
 
 
-def test_mixing_waits_for_the_rest():
+def test_people_are_heard_separately():
     e = listening()
     e._sound[1] += np.full(320, 30000, dtype=np.int16).tobytes()
     e._came_at[1] = time.monotonic()
-    assert e.take(640) == (b"", [1])  # half a piece: the other half is on its way
+    assert e.take(640) == ({}, {1})  # half a piece: the other half is on its way
     e._sound[1] += np.full(320, 30000, dtype=np.int16).tobytes()
     e._sound[2] += np.full(640, 30000, dtype=np.int16).tobytes()
-    mixed, speakers = e.take(640)
-    assert speakers == [1, 2] and set(np.frombuffer(mixed, dtype=np.int16)) == {32767} and e.take(640) == (b"", [])
+    pieces, unfinished = e.take(640)
+    assert {user: len(pcm) for user, pcm in pieces.items()} == {1: 1280, 2: 1280} and not unfinished and e.take(640) == ({}, set())
+
+
+def test_one_speaker_after_the_other():
+    log = []
+    chat = NS(hear=lambda pcm, who: log.append((who.first_name if who else None, len(pcm))), quiet=lambda pcm: log.append("quiet"),
+              silence=lambda: log.append("end"))
+    f, now, piece = floor.Floor(chat, {1: Person("discord:1", "Оля"), 2: Person("discord:2", "Ян")}.get), 100.0, bytes(1280)
+
+    def go(seconds, *who):
+        nonlocal now
+        for _ in range(round(seconds / 0.04)):
+            now += 0.04
+            f.step(now, 0.04, {w: piece for w in who}, set())
+        found = [e if isinstance(e, str) else e[0] for e in log]
+        log.clear()
+        return [e for i, e in enumerate(found) if not i or e != found[i - 1]]
+    assert go(1) == [] and go(0.4, 1) == ["Оля"]
+    assert go(0.4, 1, 2) == ["Оля"]     # both speak: Ян is kept for later
+    assert go(0.6) == ["quiet", "Ян", "quiet"] and go(0.2) == ["quiet"] and go(0.6) == ["quiet", "end"]
+    go(5, 1)
+    assert go(1.2) == ["quiet"] and go(0.4) == ["quiet", "end"]  # people who tell something may think in between
+    assert go(0.2, 2) == ["Ян"] and go(0.2) == ["quiet"] and go(0.4, 1) == ["quiet", "Оля"]
+    assert go(16, 1, 2)[-2:] == ["Оля", "Ян"]  # nobody has to wait for ever
+    assert go(3)[-1] == "end" and go(0.1, 7) == [None]
 
 
 def test_speaking():
@@ -224,8 +248,8 @@ def test_call_passes_sound_and_ends(monkeypatch):
         async def run(self, occasion):
             await asyncio.sleep(60)
 
-        def hear(self, pcm, speakers):
-            self.log.append(speakers)
+        def hear(self, pcm, speaker):
+            self.log.append(speaker.first_name)
 
         def quiet(self, pcm):
             self.log.append("quiet")
@@ -233,7 +257,7 @@ def test_call_passes_sound_and_ends(monkeypatch):
         def silence(self):
             self.log.append("silence")
     monkeypatch.setattr(voice, "VoiceChat", Talk)
-    monkeypatch.setattr(voice, "TAIL_SECONDS", 0.2)
+    monkeypatch.setattr(floor, "TAIL_SECONDS", 0.2)
     monkeypatch.setattr(voice, "ALONE_SECONDS", 0.4)
 
     async def scenario(mia, _):
@@ -249,7 +273,7 @@ def test_call_passes_sound_and_ends(monkeypatch):
         task = asyncio.create_task(call.run(""))
         e._sound[1] += bytes(640 * 2 * 2)
         await asyncio.sleep(0.6)
-        assert call.chat.log[:4] == ["quiet", ["Оля"], ["Оля"], "quiet"] and call.chat.log[-1] == "silence" and call.people()[0].id == "discord:1"
+        assert call.chat.log[:3] == ["Оля", "Оля", "quiet"] and call.chat.log[-1] == "silence" and call.people()[0].id == "discord:1"
         assert not task.done()
         channel.members = [NS(id=99, bot=True)]
         await asyncio.wait_for(task, 2)
@@ -563,6 +587,7 @@ def test_voice_and_text_channels_share_the_memory():
         assert set(client.nearby("discord:2")) == {"discord:1"} and set(client.nearby("discord:1")) == {"discord:2"}
         assert set(client.nearby("discord:4")) == {"discord:1", "discord:3"} and set(client.nearby("discord:3")) == {"discord:2", "discord:4"}
         assert client.nearby(7) == {}
+        assert set(client.nearby("discord:4", only_open=True)) == {"discord:1"} and set(client.nearby("discord:3", only_open=True)) == {"discord:2"}
         olya, connectors = Person("discord:7", "Оля"), [client.connectors[0], Memory(mia.gatekeeper), History()]
 
         async def ctx(number):
@@ -586,5 +611,8 @@ def test_voice_and_text_channels_share_the_memory():
         assert "рыбалку" in (await call(2, "search_history", query="рыбалку"))["matches"][0]
         assert "No matches" in (await call(2, "search_history", query="секретный"))["matches"][0]
         assert "секретный" in await prompt(4)
+        await call(3, "save_memory", topic="Рыбалка", content="без Яна")  # the same topic in a closed channel stays there
+        assert "без Яна" in str(await call(3, "recall_memory", topic="рыбалка")) and "без Яна" in await prompt(4)
+        assert "без Яна" not in await prompt(1) + await prompt(2) and "в шесть" in str(await call(2, "recall_memory", topic="Рыбалка"))
         await client.close()
     with_mia(scenario)

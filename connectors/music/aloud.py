@@ -1,9 +1,9 @@
 """Playing songs in the voice channel that Mia is in."""
 import asyncio
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 from connectors.music.youtube import MusicService
-from core.tools import Audio, Connector, Context, tool
+from core.tools import Audio, Connector, Context, ToolResult, tool
 
 NOT_THERE = {"error": "You are not in a voice channel here. Enter it first with `join_voice`, then call this again."}
 
@@ -33,7 +33,7 @@ class Jukebox(Connector):
                 "If they only repeat a request whose song is loading or has just begun, do not call again: say that it is coming.")
 
     @tool
-    async def play_music(self, ctx: Context, query: str, track_id: Optional[str] = None, queue: bool = False) -> dict:
+    async def play_music(self, ctx: Context, query: str, track_id: Optional[str] = None, queue: bool = False) -> Union[dict, ToolResult]:
         """Play a song aloud in the voice channel, for everybody there. Call it when somebody asks to put on music, a song or an artist. It starts at once, instead of what is playing now. For several songs call it once for each, from the second one on with queue=True.
         Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name an artist, a mood or a genre, choose a well-known song yourself and say its title. This is the tool for every wish to hear something, never `generate_music`.
         Args:
@@ -66,12 +66,12 @@ class Jukebox(Connector):
             place = stage.add(Audio(title=title, performer=performer, path=path), at_once=not queue)
         except ValueError as e:
             return {"error": str(e)}
-        return {"status": f"In the queue, songs before it: {place}" if place else "Playing now", "title": title, "performer": performer,
-                "instruction": "Say at most a few words about it: people want to hear the song."}
+        return ToolResult({"status": f"In the queue, songs before it: {place}" if place else "Playing now", "title": title, "performer": performer,
+                           "instruction": "Say at most a few words about it: people want to hear the song."}, silent=True)
 
     @tool
     async def control_music(self, ctx: Context, action: Literal["listen", "pause", "resume", "skip", "stop", "repeat_on", "repeat_off", "volume", "status"],
-                            volume: Optional[int] = None) -> dict:
+                            volume: Optional[int] = None) -> Union[dict, ToolResult]:
         """Control the music in the voice channel, or see what is playing and what comes next.
         Args:
             action: listen: only if you have not understood somebody because of the music: it waits until they have repeated it and goes on by itself, never use resume after it; pause: only if they ask for it; resume; skip: the next song; stop: end the music and empty the queue; repeat_on and repeat_off: the same song again and again; volume: set the loudness; status: only look.
@@ -92,4 +92,4 @@ class Jukebox(Connector):
             return {"status": "The music waits. Now ask in a few words what they said."}
         elif action != "status":
             getattr(stage, action)()
-        return stage.status()
+        return ToolResult(stage.status(), silent=action != "status")

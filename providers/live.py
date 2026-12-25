@@ -62,6 +62,9 @@ class GeminiSession(LiveSession):
     async def begin(self) -> None:
         await self._send({"realtimeInput": {"activityStart": {}}})
 
+    async def see(self, jpeg: bytes) -> None:
+        await self._send({"realtimeInput": {"video": {"data": base64.b64encode(jpeg).decode(), "mimeType": "image/jpeg"}}})
+
     async def end(self) -> None:
         await self._send({"realtimeInput": {"activityEnd": {}}})
 

@@ -666,12 +666,13 @@ class DatabaseManager:
 
     # --- Auto Memory (Mia's personal notes per chat) ---
 
-    async def save_auto_memory(self, chat_id: int, user_id: int, topic: str, content: str, max_entries: int = 30, also: Iterable = ()):
+    async def save_auto_memory(self, chat_id: int, user_id: int, topic: str, content: str, max_entries: int = 30):
         """Save or update a personal memory note. Upserts by (chat_id, topic).
         If max_entries is exceeded, removes the least recently used entry."""
         now = datetime.utcnow()
-        # A note about the same thing may have been made in another private chat of the person, or in a chat nearby
-        existing = await self.auto_memory.find_one({"chat_id": {"$in": [*await self.accounts_of(chat_id), *also]}, "topic": topic}, {"chat_id": 1})
+        # A note about the same thing may have been made in another private chat of the person. Never write into a chat nearby:
+        # a closed channel knows the open ones, but not the other way round
+        existing = await self.auto_memory.find_one({"chat_id": {"$in": await self.accounts_of(chat_id)}, "topic": topic}, {"chat_id": 1})
         if existing:
             chat_id = existing["chat_id"]
         result = await self.auto_memory.update_one(
@@ -708,19 +709,14 @@ class DatabaseManager:
         logger.info(f"Auto memory: {action} '{topic}' for chat {chat_id}")
 
     async def recall_auto_memory(self, chat_id: int, topic: str, also: Iterable = ()) -> Optional[Dict[str, Any]]:
-        """Recall a memory by topic (case-insensitive partial match).
+        """Recall a memory by topic (case-insensitive partial match), first from this chat, then from those in `also`.
         Increments access_count and updates updated_at on access."""
         import re
-        chats = {"$in": [*await self.accounts_of(chat_id), *also]}
-        # Try exact match first, then partial
-        entry = await self.auto_memory.find_one({"chat_id": chats, "topic": topic})
-        if not entry:
-            # Case-insensitive partial match
-            try:
-                pattern = re.compile(re.escape(topic), re.IGNORECASE)
-                entry = await self.auto_memory.find_one({"chat_id": chats, "topic": pattern})
-            except Exception:
-                pass
+        pattern = re.compile(re.escape(topic), re.IGNORECASE)
+        entry = None
+        for wanted in (topic, pattern):  # an exact match first
+            for chats in (await self.accounts_of(chat_id), list(also)):
+                entry = entry or await self.auto_memory.find_one({"chat_id": {"$in": chats}, "topic": wanted}, sort=[("updated_at", -1)])
 
         if entry:
             # Update access stats

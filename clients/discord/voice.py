@@ -7,6 +7,7 @@ from typing import Any, Optional
 import discord
 
 from clients.discord.ears import RATE, Ears
+from clients.discord.floor import Floor
 from clients.discord.mouth import Mouth
 from core.tools import Person
 from core.voice_chat import VoiceChat
@@ -14,8 +15,6 @@ from core.voice_chat import VoiceChat
 logger = logging.getLogger(__name__)
 
 PIECE_SECONDS = 0.04
-LEAD_SECONDS = 0.4           # silence put before speech: the model understands clipped first words better
-TAIL_SECONDS = 0.8           # silence after speech before it counts as finished; shorter pauses belong to the phrase
 ALONE_SECONDS = 60           # nobody else is in the channel
 QUIET_SECONDS = 20 * 60      # nobody says anything
 KEYS_SECONDS = 8             # to agree on the keys; a greeting before that would be lost
@@ -72,6 +71,9 @@ class Call:
     def people(self) -> list:
         return [person(m) for m in self.connection.channel.members if not m.bot]
 
+    def _find(self, user_id: int) -> Optional[Person]:
+        return next((person(m) for m in self.connection.channel.members if m.id == user_id), None)
+
     async def run(self, occasion: str) -> None:
         self.connection.listen()
         await self._wait_for_keys()
@@ -103,28 +105,17 @@ class Call:
 
     async def _pass_sound(self, talking: asyncio.Task) -> None:
         samples = int(RATE * PIECE_SECONDS)
-        patience = Patience(self.mouth, self.chat)
+        patience, floor = Patience(self.mouth, self.chat), Floor(self.chat, self._find)
         now = time.monotonic()
-        spoke_at, company_at, connected_at, quiet_since, next_at, left_at = 0.0, now, now, now, now, 0.0
+        company_at, connected_at, quiet_since, next_at, left_at = now, now, now, now, 0.0
         while not talking.done():
             next_at += PIECE_SECONDS
             await asyncio.sleep(max(0.0, next_at - time.monotonic()))
             now = time.monotonic()
             next_at = max(next_at, now - 0.5)  # after a hiccup do not hurry through everything that was missed
-            sound, speakers = self.connection.take(samples)
-            patience.step(now, bool(speakers))
-            if sound:
-                if not spoke_at:
-                    self.chat.quiet(bytes(int(RATE * LEAD_SECONDS) * 2))
-                names = {m.id: m.display_name for m in self.connection.channel.members}
-                self.chat.hear(sound, [names[s] for s in speakers if s in names])
-                spoke_at = now
-            elif spoke_at and not speakers:
-                if now - spoke_at < TAIL_SECONDS:
-                    self.chat.quiet(bytes(samples * 2))
-                else:
-                    self.chat.silence()
-                    spoke_at = 0.0
+            pieces, unfinished = self.connection.take(samples)
+            patience.step(now, bool(pieces or unfinished))
+            floor.step(now, PIECE_SECONDS, pieces, unfinished)
             self.connection.keep_alive()
             if any(not m.bot for m in self.connection.channel.members):
                 company_at = now

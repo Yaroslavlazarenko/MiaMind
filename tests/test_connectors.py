@@ -109,7 +109,7 @@ def test_all_tools_are_described_and_names_differ():
     made = connectors.create(connectors.Services(config, None, llm, None, None, Gatekeeper(llm, Toolbox([]))))
     assert [c.name for c in made] == list(connectors.FACTORIES)
     tools = [t for c in made if c.name != "mcp" for t in asyncio.run(c.tools())]
-    assert len({t.name for t in tools}) == len(tools) == 29 and all(len(t.spec.description) > 40 for t in tools)
+    assert len({t.name for t in tools}) == len(tools) == 32 and all(len(t.spec.description) > 40 for t in tools)
     assert {t.name for t in tools if t.read_only} == {"search_history", "get_history_by_date"}
 
 

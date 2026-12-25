@@ -62,7 +62,7 @@ def open_packet(data: bytes, key: bytes) -> Optional[tuple]:
 
 
 class Ears(discord.VoiceClient):
-    """A voice connection that also hears. `take` gives the sound of everybody since the last call."""
+    """A voice connection that also hears. `take` gives the sound of each person since the last call."""
     supported_modes = ("aead_xchacha20_poly1305_rtpsize",)  # the one that Discord always offers
 
     def __init__(self, client: discord.Client, channel: Any):
@@ -152,24 +152,18 @@ class Ears(discord.VoiceClient):
     # --- for the conversation ---
 
     def take(self, samples: int) -> tuple:
-        """The next piece of sound, everybody mixed together, and the ids of those who speak.
-        Without sound but with speakers: the rest of the piece is still on its way."""
-        size, pieces, speakers, now = samples * 2, [], [], time.monotonic()
+        """The next piece of sound of everybody who speaks, by user id, and the ids of those whose piece is still on its way."""
+        size, pieces, unfinished, now = samples * 2, {}, set(), time.monotonic()
         with self._lock:
             for user_id, buffer in self._sound.items():
                 if not buffer:
                     continue
-                speakers.append(user_id)
                 if len(buffer) >= size or now - self._came_at.get(user_id, 0.0) > LATE_SECONDS:
-                    pieces.append(bytes(buffer[:size]))
+                    pieces[user_id] = bytes(buffer[:size])
                     del buffer[:size]
-        if not pieces:
-            return b"", speakers
-        mixed = np.zeros(samples, dtype=np.int32)
-        for piece in pieces:
-            sound = np.frombuffer(piece, dtype=np.int16)
-            mixed[: len(sound)] += sound
-        return np.clip(mixed, -32768, 32767).astype(np.int16).tobytes(), speakers
+                else:
+                    unfinished.add(user_id)
+        return pieces, unfinished
 
     def keep_alive(self) -> None:
         """Who only listens sends nothing, and routers would close the way back."""
