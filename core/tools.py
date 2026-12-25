@@ -171,7 +171,7 @@ def _make_tool(connector: "Connector", method: Callable) -> Tool:
 class Connector(ABC):
     """A set of tools that belong together. Switch connectors on and off with CONNECTORS in `.env`."""
     name: str
-    requires: str = ""  # "voice", "image" or "audio": the client must be able to send it
+    requires: str = ""  # "voice", "image", "audio" or "aloud": the client must be able to do it
 
     def __init__(self) -> None:
         methods = (getattr(self, n) for n in dir(type(self)) if hasattr(getattr(type(self), n), "_tool_options"))

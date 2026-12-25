@@ -28,6 +28,7 @@ The core knows nothing about Telegram, about particular tools or about a particu
 - **Memory.** Facts about people, personal notes and the full history, with search by words and dates. A private fact stays in the chat where it was told.
 - **One person, several accounts.** Telegram and Discord accounts of the same person can share the private memory; see below.
 - **Voice channels.** She enters a Discord voice channel, listens and talks through a live model, with her usual tools and memory.
+- **Music on request.** In a voice channel she plays any song she is asked for, aloud or in the chat, with a queue, pause, skip, repeat and volume.
 - **Background work.** Long tasks run beside the chat, and she goes on answering. An answer that takes more than a minute moves to the background by itself.
 - **Long conversations.** Old messages become summaries, recent ones stay word for word.
 - **Media.** Photos, PDF, videos, round videos, stickers and TikTok links. Voice is transcribed with Groq Whisper. Only Gemini watches videos; other models get the speech and a note.

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
 from core.llm import Media
-from core.tools import Context, Person
+from core.tools import Audio, Context, Person
 
 
 class NotAllowed(Exception):
@@ -60,11 +60,41 @@ class File:
     name: str = ""
 
 
+class Stage(ABC):
+    """A place where Mia can play music aloud, such as a voice channel that she is in."""
+
+    @abstractmethod
+    def add(self, song: Audio, at_once: bool = False) -> int:
+        """Play a song after the others, or instead of the present one. Returns how many are before it."""
+
+    @abstractmethod
+    def pause(self) -> None: ...
+
+    @abstractmethod
+    def resume(self) -> None: ...
+
+    @abstractmethod
+    def skip(self) -> None: ...
+
+    @abstractmethod
+    def stop(self) -> None: ...
+
+    @abstractmethod
+    def repeat(self, enabled: bool) -> None: ...
+
+    @abstractmethod
+    def volume(self, percent: int) -> None: ...
+
+    @abstractmethod
+    def status(self) -> dict:
+        """playing, paused, repeat, volume_percent, next"""
+
+
 class ChatClient(ABC):
     """Chats of one client. Its chat ids are text that starts with its name, such as `discord:42`;
     only Telegram uses bare numbers, because its chats were here first."""
     name: str
-    can_deliver: frozenset = frozenset()  # any of "voice", "image", "audio"
+    can_deliver: frozenset = frozenset()  # any of "voice", "image", "audio", "aloud"
     connectors: list = []                 # tools for the chats of this client
     everywhere: list = []                 # tools of this client for the chats of all clients
     formatting: str = "Answer in plain text."
@@ -106,6 +136,10 @@ class ChatClient(ABC):
 
     async def file(self, file_id: str) -> File:
         raise NotDelivered("This client has no files")
+
+    def stage(self, chat_id: Any) -> Optional[Stage]:
+        """Where music for this chat can be heard now. Needs "aloud" in `can_deliver`."""
+        return None
 
     async def avatar(self, owner_id: Any = None) -> Optional[bytes]:
         """The picture of a person or a chat; without an id, Mia's own."""

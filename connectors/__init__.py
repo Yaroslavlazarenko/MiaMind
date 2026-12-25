@@ -71,6 +71,11 @@ def _music(s):
     return Music()
 
 
+def _jukebox(s):
+    from connectors.music.aloud import Jukebox
+    return Jukebox()
+
+
 def _tiktok(s):
     from connectors.tiktok import TikTok
     return TikTok(s.llm, s.transcription)
@@ -83,7 +88,7 @@ def _mcp(s):
 
 # The order is the order in the prompt; when two tools share a name, the first one wins
 FACTORIES = {"memory": _memory, "accounts": _accounts, "research": _research, "tasks": _tasks, "background": _background, "history": _history, "media": _media,
-             "voice": _voice, "images": _images, "music": _music, "tiktok": _tiktok, "mcp": _mcp}
+             "voice": _voice, "images": _images, "music": _music, "jukebox": _jukebox, "tiktok": _tiktok, "mcp": _mcp}
 
 
 def create(services: Services) -> list:

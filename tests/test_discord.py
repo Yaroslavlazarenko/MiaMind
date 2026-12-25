@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from discord.opus import Decoder, Encoder
 
-from clients.discord import app, delivery, ears, tools, voice
+from clients.discord import app, delivery, ears, mouth, tools, voice
 from conftest import needs_mongo, with_mia
 from core.client import Answer, NotAllowed, NotDelivered
 from core.tools import Audio, ClientAction, Image, Person, Voice
@@ -99,18 +99,85 @@ def test_speaking():
     started = []
     connection = NS(is_connected=lambda: True, is_playing=lambda: bool(started), play=lambda source, **k: started.append(k),
                     loop=NS(call_soon_threadsafe=lambda f: f()))
-    mouth = voice.Mouth(connection)
-    mouth.play(tone(0.05, rate=24000, channels=1))
-    mouth.play(tone(0.05, rate=24000, channels=1))
-    assert len(started) == 1 and not mouth.is_empty
+    speaking = mouth.Mouth(connection)
+    speaking.play(tone(0.05, rate=24000, channels=1))
+    speaking.play(tone(0.05, rate=24000, channels=1))
+    assert len(started) == 1 and not speaking.is_empty
     frames = []
-    while frame := mouth.read():
+    while frame := speaking.read():
         frames.append(frame)
-    assert len(frames) == 5 + mouth.WAIT_FRAMES - 1 and all(len(f) == 3840 for f in frames)
+    assert len(frames) == 5 + speaking.WAIT_FRAMES - 1 and all(len(f) == 3840 for f in frames)
     Decoder().decode(Encoder().encode(frames[0], 960))
-    mouth.play(b"\1\0" * 5000)
-    mouth.clear()
-    assert mouth.is_empty
+    speaking.play(b"\1\0" * 5000)
+    speaking.clear()
+    assert speaking.is_empty
+
+
+class Speaker:
+    """Takes frames like Discord does, but only when the test wants it."""
+    def __init__(self):
+        self.source, self.after, self.loop = None, None, NS(call_soon_threadsafe=lambda f: f())
+
+    def is_connected(self):
+        return True
+
+    def is_playing(self):
+        return self.source is not None
+
+    def play(self, source, after):
+        self.source, self.after = source, after
+
+    def frames(self, count):
+        found = []
+        while len(found) < count and self.source:
+            if frame := self.source.read():
+                found.append(np.frombuffer(frame, dtype=np.int16))
+            else:
+                self.source = None
+                self.after(None)
+        return found
+
+
+def song(tmp_path, name, seconds=0.4):
+    import wave
+    with wave.open(str(tmp_path / f"{name}.wav"), "wb") as f:
+        f.setnchannels(2)
+        f.setsampwidth(2)
+        f.setframerate(48000)
+        f.writeframes(tone(seconds, size=20000))
+    return Audio(name, "x", path=str(tmp_path / f"{name}.wav"))
+
+
+def test_music(tmp_path):
+    speaker = Speaker()
+    m = mouth.Mouth(speaker)
+    assert m.add(song(tmp_path, "one", 4)) == 0 and m.add(song(tmp_path, "two")) == 1
+    loud = max(f.max() for f in speaker.frames(40)[-10:])
+    assert 7000 < loud < 8500 and m.status()["playing"] == "x - one" and m.status()["next"] == ["x - two"]
+    m.play(bytes(24000))  # half a second of speech, silent here to measure the music
+    assert max(f.max() for f in speaker.frames(24)[-5:]) < loud * 0.4
+    m.pause()
+    assert speaker.frames(100)[-1].max() == 0 and not speaker.is_playing() and not m.has_music
+    m.resume()
+    assert speaker.frames(20)[-1].max() > 6000
+    m.volume(80)
+    assert speaker.frames(20)[-1].max() > loud * 1.6
+    m.skip()
+    assert m.status()["playing"] == "x - two" and speaker.frames(5)
+    m.repeat(True)
+    speaker.frames(60)
+    assert m.has_music
+    m.repeat(False)
+    speaker.frames(100)
+    assert not m.has_music and not speaker.is_playing()
+
+    m.add(Audio("broken", "x", path=str(tmp_path / "nothing")))
+    m.add(song(tmp_path, "three"))
+    assert speaker.frames(5) and m.status()["playing"] == "x - three"
+    m.add(song(tmp_path, "four"), at_once=True)
+    assert m.status()["playing"] == "x - four" and not m.status()["next"]
+    m.close()
+    assert m._source is None and not m.has_music
 
 
 @needs_mongo

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +15,7 @@ from connectors.tasks import Tasks
 from core import clock
 from core.config import Config
 from core.gatekeeper import Gatekeeper
-from core.tools import Person, Toolbox, run_tool
+from core.tools import Context, Person, Toolbox, run_tool
 from core.world_memory import WorldMemory
 
 OLYA = Person(7, "Оля")
@@ -108,7 +109,7 @@ def test_all_tools_are_described_and_names_differ():
     made = connectors.create(connectors.Services(config, None, llm, None, None, Gatekeeper(llm, Toolbox([]))))
     assert [c.name for c in made] == list(connectors.FACTORIES)
     tools = [t for c in made if c.name != "mcp" for t in asyncio.run(c.tools())]
-    assert len({t.name for t in tools}) == len(tools) == 27 and all(len(t.spec.description) > 40 for t in tools)
+    assert len({t.name for t in tools}) == len(tools) == 29 and all(len(t.spec.description) > 40 for t in tools)
     assert {t.name for t in tools if t.read_only} == {"search_history", "get_history_by_date"}
 
 
@@ -173,3 +174,43 @@ def test_mcp_server_is_used_restarted_and_reconnected():
     tools, first, error, _, second, _ = asyncio.run(asyncio.wait_for(scenario(), 40))
     assert first == second == {"result": {"found": "кот"}} and "не сегодня" in error["error"]
     assert tools["web_search"].web and tools["web_search"].in_chat and not tools["ask_gemini"].in_chat
+
+
+def test_music_aloud(monkeypatch):
+    from connectors.music.aloud import Jukebox
+
+    class Stage:
+        songs, done = [], []
+
+        def add(self, song, at_once):
+            self.songs.append((song.title, at_once))
+            return len(self.songs) - 1
+
+        def status(self):
+            return {"playing": self.songs[0][0] if self.songs else None}
+
+        def __getattr__(self, name):
+            return lambda *args: self.done.append((name, *args))
+
+    async def download(track_id=None, query=None, as_mp3=True):
+        return ("", "", "") if query == "nothing" else ("/tmp/a.mp3", query, "x")
+
+    async def scenario():
+        stages, stage, jukebox = [], Stage(), Jukebox()
+        jukebox._service.download_track = download
+        tools = {t.name: t for t in await jukebox.tools()}
+        ctx = Context(db=None, llm=None, chat=SimpleNamespace(id="discord:1"), client=SimpleNamespace(stage=lambda c: stages[0] if stages else None))
+
+        async def call(name, **args):
+            return (await run_tool(tools, ctx, name, args)).response
+        assert "join_voice" in (await call("play_music", query="a"))["error"] and "error" in await call("control_music", action="stop")
+        assert await jukebox.prompt(ctx) == ""
+        stages.append(stage)
+        assert (await call("play_music", query="a"))["status"] == "Playing now" and "before it: 1" in (await call("play_music", query="b"))["status"]
+        assert "error" in await call("play_music", query="nothing") and "Playing now: a" in await jukebox.prompt(ctx)
+        for action in ("skip", "repeat_on", "status"):
+            await call("control_music", action=action)
+        assert "error" in await call("control_music", action="volume") and "error" in await call("control_music", action="dance")
+        await call("control_music", action="volume", volume=70)
+        assert stage.done == [("skip",), ("repeat", True), ("volume", 70)]
+    asyncio.run(scenario())

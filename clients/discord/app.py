@@ -57,7 +57,7 @@ class Bot(discord.Client):
 
 class DiscordClient(ChatClient):
     name = "discord"
-    can_deliver = frozenset({"voice", "image", "audio"})
+    can_deliver = frozenset({"voice", "image", "audio", "aloud"})
     formatting = (
         "Discord Markdown: **жирный**, *курсив*, `код`, списки через «- ». Никаких HTML-тегов. "
         "Ссылки пиши так: [название](<URL>). Пиши коротко, как в обычном чате.")
@@ -220,6 +220,11 @@ class DiscordClient(ChatClient):
     def guild_of(self, chat_id: Any) -> Optional[discord.Guild]:
         channel = self.bot.get_channel(_number(chat_id)) if str(chat_id).startswith("discord:") else None
         return getattr(channel, "guild", None)
+
+    def stage(self, chat_id: Any) -> Any:
+        guild = self.guild_of(chat_id)
+        call = self.voice.call(guild.id) if guild else None
+        return call.mouth if call else None
 
     async def member(self, guild: discord.Guild, sender: Any) -> Optional[discord.Member]:
         """The person as a member of the server."""

@@ -1,6 +1,7 @@
 import os
 import logging
 import asyncio
+import time
 from typing import Optional, List, Dict, Any, Tuple
 import yt_dlp
 
@@ -8,6 +9,8 @@ logger = logging.getLogger(__name__)
 
 class MusicService:
     CACHE_DIR = "/tmp/music_cache"
+    KEEP_SECONDS = 24 * 3600
+    MAX_SECONDS = 2 * 3600  # longer than any song: streams and day-long mixes would fill the disk
     # YouTube asks servers to "confirm you're not a bot"; cookies of a signed-in account get past that.
     # yt-dlp writes refreshed cookies back, so the file must be writable. ./data is mounted from the host.
     COOKIE_PATHS = ["/app/data/cookies.txt"]
@@ -91,23 +94,36 @@ class MusicService:
 
         return tracks
 
-    async def download_track(self, track_id: Optional[str] = None, query: Optional[str] = None) -> Tuple[Optional[str], str, str]:
+    async def download_track(self, track_id: Optional[str] = None, query: Optional[str] = None,
+                             as_mp3: bool = True) -> Tuple[Optional[str], str, str]:
+        """(path, title, performer). Without `as_mp3` the file stays as it comes, which is some seconds faster."""
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._download_sync, track_id, query)
+        return await loop.run_in_executor(None, self._download_sync, track_id, query, as_mp3)
 
-    def _download_sync(self, track_id: Optional[str] = None, query: Optional[str] = None) -> Tuple[Optional[str], str, str]:
+    def _forget_old_files(self) -> None:
+        for file in os.scandir(self.CACHE_DIR):
+            try:
+                if time.time() - file.stat().st_mtime > self.KEEP_SECONDS:
+                    os.remove(file.path)
+            except OSError:
+                pass
+
+    def _download_sync(self, track_id: Optional[str] = None, query: Optional[str] = None, as_mp3: bool = True) -> Tuple[Optional[str], str, str]:
         os.makedirs(self.CACHE_DIR, exist_ok=True)
+        self._forget_old_files()
         outtmpl = os.path.join(self.CACHE_DIR, "%(id)s.%(ext)s")
         opts = self._get_base_ydl_opts()
         opts.update({
             'format': 'bestaudio[ext=m4a]/bestaudio/best',
             'outtmpl': outtmpl,
-            'postprocessors': [{
+            'match_filter': yt_dlp.utils.match_filter_func(f"!is_live & duration<?{self.MAX_SECONDS}"),
+        })
+        if as_mp3:
+            opts['postprocessors'] = [{
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': 'mp3',
                 'preferredquality': '192',
-            }],
-        })
+            }]
 
         targets = []
         if track_id:
@@ -139,9 +155,12 @@ class MusicService:
                     out_id = entry.get('id')
                     title = entry.get('title') or query or "Music Track"
                     uploader = entry.get('uploader') or entry.get('artist') or "Music"
-                    mp3_path = os.path.join(self.CACHE_DIR, f"{out_id}.mp3")
-                    if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 100000:
-                        return mp3_path, title, uploader
+                    if as_mp3:
+                        path = os.path.join(self.CACHE_DIR, f"{out_id}.mp3")
+                    else:
+                        path = next((d.get('filepath') for d in entry.get('requested_downloads') or []), None) or ""
+                    if os.path.exists(path) and os.path.getsize(path) > 100000:
+                        return path, title, uploader
                 except Exception as dl_err:
                     logger.debug(f"Target {t} download failed, trying next: {dl_err}")
                     continue

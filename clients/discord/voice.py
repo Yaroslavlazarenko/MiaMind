@@ -1,14 +1,13 @@
 """Mia in Discord voice channels: coming, talking, leaving."""
 import asyncio
 import logging
-import threading
 import time
 from typing import Any, Optional
 
 import discord
-import numpy as np
 
 from clients.discord.ears import RATE, Ears
+from clients.discord.mouth import Mouth
 from core.tools import Person
 from core.voice_chat import VoiceChat
 
@@ -20,63 +19,6 @@ ALONE_SECONDS = 60           # nobody else is in the channel
 QUIET_SECONDS = 20 * 60      # nobody says anything
 KEYS_SECONDS = 8             # to agree on the keys; a greeting before that would be lost
 LOST_SECONDS = 45            # the connection is gone, or somebody has thrown Mia out
-FRAME = discord.opus.Encoder.FRAME_SIZE  # 20 ms, 48 kHz stereo
-
-
-def to_stereo_48k(pcm: bytes) -> bytes:
-    """What the live model says (24 kHz mono) as Discord wants it."""
-    mono = np.frombuffer(pcm, dtype=np.int16).astype(np.int32)
-    if not len(mono):
-        return b""
-    following = np.append(mono[1:], mono[-1])
-    doubled = np.empty(len(mono) * 2, dtype=np.int32)
-    doubled[0::2], doubled[1::2] = mono, (mono + following) // 2
-    return np.repeat(doubled.astype(np.int16), 2).tobytes()
-
-
-class Mouth(discord.AudioSource):
-    """Sound that is still being made: plays what there is and waits a little for more."""
-    WAIT_FRAMES = 25
-
-    def __init__(self, connection: discord.VoiceClient):
-        self._connection = connection
-        self._sound = bytearray()
-        self._lock = threading.Lock()
-        self._waited = 0
-
-    @property
-    def is_empty(self) -> bool:
-        return not self._sound
-
-    def play(self, pcm: bytes) -> None:
-        with self._lock:
-            self._sound += to_stereo_48k(pcm)
-        self._start()
-
-    def _start(self) -> None:
-        if self._connection.is_connected() and not self._connection.is_playing():
-            self._waited = 0
-            self._connection.play(self, after=self._ended, application="voip", signal_type="voice")
-
-    def _ended(self, error: Optional[Exception]) -> None:
-        if error:
-            logger.error(f"Could not speak: {error!r}")
-        elif self._sound:  # more came at the very last moment
-            self._connection.loop.call_soon_threadsafe(self._start)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._sound.clear()
-
-    def read(self) -> bytes:
-        with self._lock:
-            frame = bytes(self._sound[:FRAME])
-            del self._sound[:FRAME]
-        if frame:
-            self._waited = 0
-            return frame.ljust(FRAME, b"\0")
-        self._waited += 1
-        return bytes(FRAME) if self._waited < self.WAIT_FRAMES else b""
 
 
 class Call:
@@ -84,9 +26,9 @@ class Call:
 
     def __init__(self, mia: Any, client: Any, channel: discord.VoiceChannel, connection: Ears):
         self.channel, self.connection = channel, connection
-        self._mouth = Mouth(connection)
+        self.mouth = Mouth(connection)
         self.chat = VoiceChat(mia, mia.live, client, f"discord:{channel.id}", f"{channel.guild.name} / {channel.name}",
-                              self._mouth, self.people)
+                              self.mouth, self.people)
         self._leaving = False
 
     def people(self) -> list:
@@ -103,6 +45,7 @@ class Call:
             result = (await asyncio.gather(talking, return_exceptions=True))[0]
             if isinstance(result, Exception):
                 logger.error(f"The conversation in {self.channel} ended: {result}")
+            self.mouth.close()
             logger.info(f"Left {self.channel}. Packets: {dict(self.connection.counts)}")
             await self.connection.disconnect(force=True)
 
@@ -121,7 +64,7 @@ class Call:
     async def _pass_sound(self, talking: asyncio.Task) -> None:
         samples = int(RATE * PIECE_SECONDS)
         now = time.monotonic()
-        spoke_at, company_at, connected_at, next_at, left_at = 0.0, now, now, now, 0.0
+        spoke_at, company_at, connected_at, quiet_since, next_at, left_at = 0.0, now, now, now, now, 0.0
         while not talking.done():
             next_at += PIECE_SECONDS
             await asyncio.sleep(max(0.0, next_at - time.monotonic()))
@@ -141,16 +84,18 @@ class Call:
             self.connection.keep_alive()
             if any(not m.bot for m in self.connection.channel.members):
                 company_at = now
+            if self.mouth.has_music:  # people are listening
+                quiet_since = now
             if self._leaving:  # after the goodbye is spoken
                 left_at = left_at or now
-                if (self._mouth.is_empty and now - left_at > 4) or now - left_at > 20:
+                if (self.mouth.is_empty and now - left_at > 4) or now - left_at > 20:
                     return
             if self.connection.is_connected():
                 connected_at = now
             if now - connected_at > LOST_SECONDS:
                 logger.info(f"The connection to {self.channel} is gone")
                 return
-            if now - company_at > ALONE_SECONDS or now - self.chat.last_sound > QUIET_SECONDS:
+            if now - company_at > ALONE_SECONDS or now - max(self.chat.last_sound, quiet_since) > QUIET_SECONDS:
                 logger.info(f"Leaving {self.channel}: nobody is talking")
                 return
 
