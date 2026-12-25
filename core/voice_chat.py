@@ -25,7 +25,10 @@ TOOL_PATIENCE_SECONDS = 8  # then Mia goes on talking and gets the result later
 LEAD = bytes(int(0.4 * RATE_IN) * 2)  # silence before speech: the model understands clipped first words better
 LETTERS_PER_SECOND = 25    # nobody speaks faster
 WORDS_SECONDS = 3          # the words of a turn do not come later than this
-INTERRUPT_SECONDS = 0.3    # of speech: then it is no cough, and Mia falls silent
+COUGH_SECONDS = 0.3        # a shorter sound while Mia speaks is nothing that the model needs to hear
+INTERRUPT_SECONDS = 0.6    # of sound: Mia stops in the middle of her sentence
+GO_ON_SECONDS = 1          # after the silence: if no words have come by then, it was only a noise and she finishes the sentence
+STALE_SECONDS = 8          # after a longer stop nobody needs the rest of it
 SILENCE_BYTES = int(0.3 * RATE_IN) * 2  # of a pause that the model hears: after a second it would answer into the pause by itself
 MORE_SECONDS = 3           # to wait for the rest of a sentence that breaks off
 REPLY_SECONDS = 20         # after a question of Mia the next words are for her
@@ -63,7 +66,12 @@ class Turn:
 
 class Player(Protocol):
     def play(self, pcm: bytes) -> None: ...
-    def clear(self) -> None: ...
+
+    def clear(self) -> None:
+        """Forget what has not been heard yet, and end a halt."""
+
+    def halt(self, on: bool) -> None:
+        """Be silent and keep what is left, or go on with it."""
 
     @property
     def is_empty(self) -> bool:
@@ -96,6 +104,8 @@ class VoiceChat:
         self._commented = False  # Mia has said something since somebody spoke
         self._mute = False       # what she says now is not needed
         self._voice_at = 0.0     # when her last sound came
+        self._disturbed = False  # people have made a sound while she speaks: if it was words, she does not finish her sentence
+        self._halted_at = 0.0    # since when she has been waiting to finish it, 0: she is not
         self._tools: dict = {}
         self._calls: set = set()
         self._turns: list = []      # speech whose words may still come: Turn
@@ -116,14 +126,11 @@ class VoiceChat:
             self._words_before = self.words
         before, self._spoken = self._spoken, self._spoken + len(pcm)
         if before < INTERRUPT_SECONDS * RATE_IN * 2 <= self._spoken:
-            self._player.clear()
-            if self._said:
-                self._end_turn()
             if self._deciding:  # they go on talking: it is decided when they have finished
                 self._deciding.cancel()
                 self._decided(False)
-            elif self._answering or self._unasked:
-                self._answer = self._answering = False  # nobody needs the rest
+            elif self._answering or self._unasked or not self._player.is_empty:
+                self._halt()
 
     def quiet(self, pcm: bytes) -> None:
         """Silence right after speech."""
@@ -135,6 +142,32 @@ class VoiceChat:
             asyncio.get_running_loop().call_later(4, self._report, self._spoken / RATE_IN / 2, self._words_before)
         self._spoken = 0
         self._put(None)
+        if self._halted_at:
+            asyncio.get_running_loop().call_later(GO_ON_SECONDS, self._go_on)
+
+    def _halt(self) -> None:
+        self._disturbed, self._halted_at = True, self._halted_at or time.monotonic()
+        self._player.halt(True)
+
+    def _go_on(self) -> None:
+        """Nobody has said a word: Mia finishes her sentence."""
+        if not self._halted_at or self._spoken >= INTERRUPT_SECONDS * RATE_IN * 2:
+            return
+        seconds = time.monotonic() - self._halted_at
+        logger.info(f"A noise in {self._chat_id} stopped Mia for {seconds:.1f} s")
+        if seconds > STALE_SECONDS:
+            self._give_up()
+        else:
+            self._halted_at = 0.0
+            self._player.halt(False)
+
+    def _give_up(self) -> None:
+        """People have said something: nobody needs the rest of her sentence."""
+        self._disturbed, self._halted_at = False, 0.0
+        self._player.clear()
+        self._answer = self._answering = False
+        if self._said:
+            self._end_turn()
 
     @property
     def is_busy(self) -> bool:
@@ -238,7 +271,7 @@ class VoiceChat:
                     held = []
                     continue
                 held.append(item)
-                if sum(len(pcm) for who, pcm in held if who) < INTERRUPT_SECONDS * RATE_IN * 2:
+                if sum(len(pcm) for who, pcm in held if who) < COUGH_SECONDS * RATE_IN * 2:
                     continue
                 item = held.pop()
             for earlier in held:
@@ -260,6 +293,7 @@ class VoiceChat:
                 speaker = who
                 self._turns.append(Turn(_clean(who.full_name)))
                 self._commented = self._mute = False
+                self._disturbed = bool(self._halted_at) or not self._player.is_empty
                 if self._answering and time.monotonic() - self._voice_at > 1.5:  # that answer is over, this needs a new reason
                     self._answer = self._answering = False
                 await self._session.begin()
@@ -306,6 +340,8 @@ class VoiceChat:
             return
         if isinstance(event, Sound):
             self._commented, self._voice_at = True, time.monotonic()
+            if self._spoken >= INTERRUPT_SECONDS * RATE_IN * 2 and not self._halted_at:  # she does not begin while somebody speaks
+                self._halt()
             self._player.play(event.pcm)
         elif isinstance(event, Said):
             self._said += event.text
@@ -314,8 +350,9 @@ class VoiceChat:
             self._question = self.asked and not self._unasked  # a greeting asks nobody in particular
         elif isinstance(event, Interrupted):
             self._mute = False
-            self._player.clear()
-            self._end_turn()
+            if not self._disturbed:  # otherwise the words decide, if there are any
+                self._player.clear()
+                self._end_turn()
         elif isinstance(event, TurnEnd):
             self._mute = False
             if self._answering:  # otherwise it is the end of an earlier answer, and the one to the last words still comes
@@ -338,6 +375,8 @@ class VoiceChat:
     def _understood(self, text: str) -> None:
         if not text.strip():
             return
+        if self._disturbed:
+            self._give_up()
         self._words_of(text)
         self._open, self._named = True, self._named or mentions_mia(text)
         self.words += len(text.strip())

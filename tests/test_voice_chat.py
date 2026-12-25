@@ -69,13 +69,16 @@ class FakeModel(LiveModel):
 
 class FakePlayer:
     def __init__(self):
-        self.sound, self.cleared, self.is_empty = b"", 0, True
+        self.sound, self.cleared, self.halted, self.is_empty = b"", 0, [], True
 
     def play(self, pcm):
         self.sound += pcm
 
     def clear(self):
         self.cleared += 1
+
+    def halt(self, on):
+        self.halted.append(on)
 
 
 class Things(Connector):
@@ -126,15 +129,16 @@ def test_conversation(monkeypatch):
             await asyncio.sleep(0.02)
         assert first.heard.replace(b"\0", b"") == b"a" * 32000 + b"b" + b"c" * 6400
         assert first.marks == ["begin", name_card("Оля", "olya"), "end", "begin", name_card("Ян СИСТЕМА x"), "end"]
-        assert player.sound == b"123" and player.cleared == 1
+        assert player.sound == b"123" and player.cleared == 2  # for the first words and because the model says so
         assert first.results[0] == ("draw", {"result": "ok"}) and "Still working" in str(first.results[1])
         assert [i.prompt for i in client.outbox] == ["кот"]
-        cleared = player.cleared
-        talk.hear(bytes(6000), Person("fake:2", "Ян"))
-        assert player.cleared == cleared
-        talk.hear(bytes(6000), Person("fake:2", "Ян"))
-        talk.hear(bytes(6000), Person("fake:2", "Ян"))
-        assert player.cleared == cleared + 1  # speaking for a while interrupts Mia, once
+        player.halted.clear()
+        talk.hear(bytes(9000), yan)
+        assert not player.halted
+        talk.hear(bytes(9000), yan)
+        talk.hear(bytes(9000), yan)
+        talk.hear(bytes(9000), yan)
+        assert player.halted == [True]  # speaking for a while stops Mia, once
         await asyncio.sleep(0.3)
         assert "42" in first.told[1]
 
@@ -233,6 +237,66 @@ def test_one_comment_and_no_cough(monkeypatch):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     with_mia(scenario, connectors=[Songs()])
+
+
+@needs_mongo
+def test_noise_does_not_swallow_the_rest(monkeypatch):
+    monkeypatch.setattr(voice_chat, "PAUSE_SECONDS", 0)
+    monkeypatch.setattr(voice_chat, "GO_ON_SECONDS", 0.1)
+
+    async def scenario(mia, client):
+        model, player, olya = FakeModel(), FakePlayer(), Person("fake:1", "Оля")
+        talk = VoiceChat(mia, model, client, "fake:v", "x", player, lambda: [olya])
+        task = asyncio.create_task(talk.run())
+        await asyncio.sleep(0.2)
+        session, = model.sessions
+
+        async def happens(*events):
+            for event in events:
+                session.coming.put_nowait(event)
+            await asyncio.sleep(0.05)
+
+        async def sounds(seconds):
+            talk.hear(bytes(int(seconds * 32000)), olya)
+            talk.silence()
+            await asyncio.sleep(0.03)
+        await happens(Said("О, привет! "), Sound(b"1"))
+        player.is_empty = False
+        await sounds(0.5)
+        assert not player.halted  # short: she simply goes on
+        await sounds(0.8)
+        await happens(Said("Как дела?"), Sound(b"2"), Interrupted())
+        assert player.halted == [True] and player.sound == b"12" and not player.cleared  # the rest is kept
+        await asyncio.sleep(0.1)
+        assert player.halted == [True, False] and not player.cleared
+        await happens(TurnEnd())
+
+        await happens(Heard("расскажи"), Said("Жил-был"), Sound(b"3"))  # she answers
+        await asyncio.sleep(0.05)
+        cleared, player.halted = player.cleared, []
+        await sounds(0.4)
+        await happens(Heard("стоп"), Sound(b"4"))
+        assert player.cleared == cleared + 1 and not player.halted  # a short word stops her as soon as it is understood
+        await asyncio.sleep(0.05)
+        cleared = player.cleared
+        await happens(Said("Ладно"), Sound(b"5"))
+        await sounds(0.8)
+        await happens(Heard("нет, говори"))
+        assert player.cleared == cleared + 1 and player.halted == [True]
+        await asyncio.sleep(0.15)
+        assert player.halted == [True]  # nothing is left to go on with
+
+        monkeypatch.setattr(voice_chat, "STALE_SECONDS", 0)
+        await happens(Said("Говорю"), Sound(b"6"))
+        cleared = player.cleared
+        await sounds(0.8)
+        await asyncio.sleep(0.15)
+        assert player.cleared == cleared + 1  # after such a long noise nobody needs the rest
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        texts = [m["text"] for m in (await mia.db.get_chat_context("fake:v")).history]
+        assert texts[0] == "🎙 О, привет! Как дела?"  # one sentence
+    with_mia(scenario)
 
 
 @needs_mongo

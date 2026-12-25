@@ -36,11 +36,13 @@ def to_stereo_48k(pcm: bytes) -> bytes:
 class Mouth(discord.AudioSource, Stage):
     """Discord takes a frame from here every 20 ms, in a thread of its own, as long as there is something to hear."""
     WAIT_FRAMES = 25  # speech comes in pieces: wait a little for more
+    OPEN_FRAMES = 500  # the first words after entering may take ten seconds
 
     def __init__(self, connection: discord.VoiceClient):
         self._connection = connection
         self._lock = threading.RLock()
         self._sound = bytearray()  # speech
+        self._halted = False       # the rest of the speech waits
         self._waited = 0
         self._songs: deque = deque()  # the first one is playing
         self._source: Any = None      # the opened first song
@@ -55,14 +57,26 @@ class Mouth(discord.AudioSource, Stage):
     def is_empty(self) -> bool:
         return not self._sound
 
+    def open(self) -> None:
+        """Send silence until the first words come: people's Discord needs a moment to begin playing somebody new."""
+        self._start()
+        self._waited = self.WAIT_FRAMES - self.OPEN_FRAMES
+
     def play(self, pcm: bytes) -> None:
         with self._lock:
             self._sound += to_stereo_48k(pcm)
-        self._start()
+        if not self._halted:
+            self._start()
+
+    def halt(self, on: bool) -> None:
+        self._halted = on
+        if self._sound and not on:
+            self._start()
 
     def clear(self) -> None:
         with self._lock:
             self._sound.clear()
+            self._halted = False
 
     # --- music ---
 
@@ -173,13 +187,13 @@ class Mouth(discord.AudioSource, Stage):
     def _ended(self, error: Optional[Exception]) -> None:
         if error:
             logger.error(f"Could not play sound: {error!r}")
-        elif self._sound or (self.has_music and not self.held):  # more came at the very last moment
+        elif (self._sound and not self._halted) or (self.has_music and not self.held):  # more came at the very last moment
             self._connection.loop.call_soon_threadsafe(self._start)
 
     def read(self) -> bytes:
         with self._lock:
-            speech = bytes(self._sound[:FRAME])
-            del self._sound[:FRAME]
+            speech = b"" if self._halted else bytes(self._sound[:FRAME])
+            del self._sound[:len(speech)]
             music = self._music()
             if not speech and not music:
                 self._waited += 1

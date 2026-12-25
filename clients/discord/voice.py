@@ -77,6 +77,7 @@ class Call:
     async def run(self, occasion: str) -> None:
         self.connection.listen()
         await self._wait_for_keys()
+        self.mouth.open()
         talking = asyncio.create_task(self.chat.run(occasion))
         try:
             await self._pass_sound(talking)

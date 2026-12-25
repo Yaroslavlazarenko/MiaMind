@@ -135,6 +135,8 @@ def test_speaking():
     speaking.play(b"\1\0" * 5000)
     speaking.clear()
     assert speaking.is_empty
+    speaking.open()
+    assert all(speaking.read() == bytes(3840) for _ in range(speaking.OPEN_FRAMES - 1)) and not speaking.read()  # silence until the first words
 
 
 class Speaker:
@@ -189,6 +191,14 @@ def test_music(tmp_path):
     assert speaker.frames(20)[-1].max() == 0
     m.go_on()
     assert speaker.frames(60)[-1].max() > 6000
+    m.play(b"\0\x40" * 24000)  # a second of speech
+    speaker.frames(5)
+    m.halt(True)
+    left = len(m._sound)
+    assert speaker.frames(60)[-1].max() < 13000 and len(m._sound) == left and not m.is_empty  # only the music
+    m.halt(False)
+    assert speaker.frames(5)[-1].max() > 16000 and len(m._sound) < left
+    m.clear()
     m.pause()
     assert speaker.frames(100)[-1].max() == 0 and not speaker.is_playing() and not m.has_music
     m.resume()
@@ -268,7 +278,7 @@ def test_call_passes_sound_and_ends(monkeypatch):
         async def disconnect(force):
             gone.append(force)
         e.channel = channel
-        e.listen, e.keep_alive, e.is_connected, e.disconnect = (lambda: None), (lambda: None), (lambda: True), disconnect
+        e.listen, e.keep_alive, e.is_connected, e.is_playing, e.disconnect = (lambda: None), (lambda: None), (lambda: True), (lambda: True), disconnect
         call = voice.Call(mia, None, channel, e)
         task = asyncio.create_task(call.run(""))
         e._sound[1] += bytes(640 * 2 * 2)
