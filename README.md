@@ -46,6 +46,7 @@ cp .env.example .env
 
 ```env
 BOT_TOKEN=...
+OWNER_CHAT=...
 MODEL=anthropic:claude-opus-5-6
 LIGHT_MODEL=openai:gpt-4o
 ANTHROPIC_API_KEY=...
@@ -87,6 +88,13 @@ A server that needs files from the chat can mount the volume `gemini_shared_medi
 `./data` on the host holds the logs and, if you want, `cookies.txt`. These are the cookies of a signed-in YouTube account in Netscape format. Only the music connector uses them, because YouTube often refuses downloads from servers without them. Use a spare account.
 
 `scripts/backup.sh DIRECTORY` copies the database and the cookies and keeps the last 14 copies; run it daily from cron.
+
+## When something breaks
+
+- **Restart or crash.** Unanswered messages are kept in the database, and Mia answers them after the start.
+- **Hang.** Mia ends herself after two minutes without a sign of life, and Docker starts her again.
+- **Errors.** Mia writes to `OWNER_CHAT` (your Telegram id), once per problem.
+- **Mia cannot start at all.** `scripts/watch.sh BACKUP_DIRECTORY` tells you instead of her; run it every 5 minutes from cron.
 
 ## Tests
 

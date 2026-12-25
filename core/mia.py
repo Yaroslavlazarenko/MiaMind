@@ -9,6 +9,7 @@ from core.agent import Agent
 from core.client import Answer, Batch, ChatClient, Incoming, NotAllowed, NotDelivered
 from core.database import ChatContext, DatabaseManager
 from core.gatekeeper import Gatekeeper
+from core.inbox import Inbox
 from core.llm import LLM
 from core.tools import Context, Person, Toolbox
 
@@ -16,7 +17,8 @@ logger = logging.getLogger(__name__)
 
 # People split a thought into several messages: wait this long after the last one before answering
 QUIET_SECONDS = 3.0
-FINISH_SECONDS = 4.0  # Docker waits ten seconds in all
+FINISH_SECONDS = 4.0  # what is not ready by then is answered after the restart
+MAX_ANSWER_SECONDS = 20 * 60  # a tool that never returns must not silence a chat for good
 
 
 class Mia:
@@ -26,11 +28,13 @@ class Mia:
         self.toolbox = toolbox
         self.agent = Agent(llm, toolbox)
         self.gatekeeper = gatekeeper
+        self.inbox = Inbox(db)
         self.clients: dict = {}
         self._locks: dict = {}
         self._queues: dict = {}   # chat id -> messages that wait for an answer
         self._last_at: dict = {}  # chat id -> when the last message came
         self._workers: dict = {}  # chat id -> the task that answers in this chat
+        self._taken: set = set()  # messages that wait or are being answered
 
     # --- clients and chats ---
 
@@ -62,11 +66,25 @@ class Mia:
 
     # --- incoming messages ---
 
-    def receive(self, client: ChatClient, chat_id: Any, is_group: bool, title: str, message: Incoming) -> None:
+    async def receive(self, client: ChatClient, chat_id: Any, is_group: bool, title: str, message: Incoming) -> None:
         """Take a message; the answer follows when the person has stopped writing."""
+        key = Inbox.key(chat_id, message.message_id)
+        if key in self._taken:
+            return
+        self._taken.add(key)
+        if not message.again:
+            await self.inbox.put(client.name, chat_id, is_group, title, message)
         self._last_at[chat_id] = time.monotonic()
         self._queues.setdefault(chat_id, []).append(message)
         self._start_worker(client, chat_id, is_group, title)
+
+    async def resume(self) -> None:
+        """Answer the messages that a restart left without an answer."""
+        found = await self.inbox.unfinished(list(self.clients))
+        if found:
+            logger.info(f"Continuing with {len(found)} message(s) from before the restart")
+        for name, chat_id, is_group, title, message in found:
+            await self.receive(self.clients[name], chat_id, is_group, title, message)
 
     def _start_worker(self, client: ChatClient, chat_id: Any, is_group: bool, title: str) -> None:
         worker = self._workers.get(chat_id)
@@ -82,11 +100,16 @@ class Mia:
             items = self._queues.pop(chat_id)
             try:
                 chat = await self.open_chat(chat_id, is_group, title, items[-1].sender)
-                await self._handle(client, chat, title, items)
+                await asyncio.wait_for(self._handle(client, chat, title, items), MAX_ANSWER_SECONDS)
+            except asyncio.TimeoutError:
+                logger.error(f"The answer in chat {chat_id} took too long and was given up")
             except (NotAllowed, NotDelivered) as e:
                 logger.error(f"The answer did not reach chat {chat_id}: {e}")
             except Exception as e:
                 logger.error(f"Could not handle messages in chat {chat_id}: {e}", exc_info=True)
+            # Not reached when Mia is stopped: then the messages stay in the inbox
+            await self.inbox.done(chat_id, items)
+            self._taken.difference_update(Inbox.key(chat_id, i.message_id) for i in items)
 
     async def _handle(self, client: ChatClient, chat: ChatContext, title: str, items: list) -> None:
         last = items[-1]
@@ -116,23 +139,31 @@ class Mia:
                 for item in items:
                     chat.confirm_message(item.message_id)
 
-            await self.send(client, chat, answer, reply_to=last.message_id if chat.is_group else None)
+            await self.send(client, chat, answer, reply_to=last.message_id if chat.is_group else None, answered=items)
             await history.compact(chat, self.gatekeeper)
 
     async def _remember(self, chat: ChatContext, items: list, pending: bool = False) -> None:
         for item in items:
-            if item.db_text:
+            known = item.again and next(
+                (m for m in chat.history if m.get("message_id") == item.message_id and m.get("role") == "user"), None)
+            if known:
+                if pending:
+                    known["pending"] = True  # only in memory, the database never has this mark
+            elif item.db_text:
                 await chat.add_message(
                     "user", item.db_text, item.message_id, timestamp=item.timestamp, pending=pending,
                     media_type="photo" if item.photo_id else None, file_id=item.photo_id)
 
     # --- outgoing messages ---
 
-    async def send(self, client: ChatClient, chat: ChatContext, answer: Answer, reply_to: Optional[int] = None) -> int:
+    async def send(self, client: ChatClient, chat: ChatContext, answer: Answer, reply_to: Optional[int] = None,
+                   answered: Optional[list] = None) -> int:
         """Send an answer and write every sent message to the history. Returns how many there were."""
         count = 0
         async for sent in client.deliver(chat, answer, reply_to):
             count += 1
+            if count == 1 and answered:  # half an answer is better than the same answer twice
+                await self.inbox.done(chat.id, answered)
             try:
                 await chat.add_message(
                     "model", sent.text, sent.message_id, timestamp=sent.timestamp,

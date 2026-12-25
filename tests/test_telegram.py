@@ -8,7 +8,7 @@ from aiogram.types import Message
 
 from clients.telegram import delivery, incoming
 from clients.telegram.formatting import reaction, split_html
-from conftest import FakeLLM
+from conftest import FakeLLM, needs_mongo, with_mia
 from core.client import Answer, NotAllowed, NotDelivered
 from core.tools import Audio, ClientAction, Image, Voice
 
@@ -146,7 +146,10 @@ def receive(monkeypatch, m, handler="on_media", data=b"data", speech="слышу
     for name in ("download", "image", "sound_of_video"):
         monkeypatch.setattr(incoming.media, name, load)
     client = NS(bot=NS(id=BOT_ID), handle="@mia_bot", stickers=NS(describe=describe), remember_thread=lambda *a: got.append(a))
-    mia = NS(open_chat=chat, llm=FakeLLM(), receive=lambda *a: got.append(a[-1]))
+
+    async def take(*args):
+        got.append(args[-1])
+    mia = NS(open_chat=chat, llm=FakeLLM(), receive=take)
     receiver = incoming.Receiver(client, mia, NS(is_configured=True, transcribe_audio=transcribe))
 
     async def run():
@@ -199,6 +202,7 @@ def test_files_that_cannot_be_read(monkeypatch):
     assert "failed" in got.text
 
 
+@needs_mongo
 def test_updates_reach_the_core():
     """The whole client with real aiogram routing; only the network is missing."""
     from aiogram.types import Update
@@ -214,8 +218,11 @@ def test_updates_reach_the_core():
         return NS(is_disabled=False, responds_to=lambda kind: True, update_message_reactions=lambda *a: note("reaction", *a),
                   update_user_message_text=lambda *a: note("edit", *a))
 
-    async def run():
-        mia = NS(db=None, llm=FakeLLM(), open_chat=chat, receive=lambda *a: got.append(a))
+    async def receive(*args):
+        got.append(args)
+
+    async def run(real, _):
+        mia = NS(db=real.db, llm=FakeLLM(), open_chat=chat, receive=receive)
         client = TelegramClient(Config(_env_file=None, bot_token="1:x"), mia, NS(is_configured=False))
         base = {"date": 1767261600, "chat": {**GROUP}, "from": {"id": 7, "is_bot": False, "first_name": "Оля"}}
         for number, update in enumerate([
@@ -227,6 +234,46 @@ def test_updates_reach_the_core():
         assert set(client._dispatcher.resolve_used_update_types()) == {"message", "edited_message", "message_reaction"}
         await client.stop()
         await client.close()
-    asyncio.run(run())
+        assert await real.db.db["telegram_updates"].count_documents({}) == 0
+    with_mia(run)
     assert [(a[1], a[2], a[4].text) for a in got] == [(-5, True, "[Оля]: Мия?")]
     assert seen == [("edit", 1, "[Оля]: Мия!", "2026-01-01 12:01"), ("reaction", 1, ["🔥"])]
+
+
+@needs_mongo
+def test_message_interrupted_while_it_is_read():
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Update
+
+    from clients.telegram.updates import Updates
+
+    async def run(mia, _):
+        store, bot, read, stuck = mia.db.db["telegram_updates"], Bot("1:x"), [], asyncio.Event()
+
+        def dispatcher(handler):
+            updates, made = Updates(mia.db), Dispatcher()
+            made.update.outer_middleware(updates)
+            made.message.register(handler)
+            return updates, made
+
+        async def slow(m):
+            stuck.set()
+            await asyncio.sleep(60)
+
+        async def quick(m):
+            read.append((m.text, m.message_id, m.bot is bot))
+        update = Update.model_validate({"update_id": 5, "message": {
+            "message_id": 1, "date": 1767261600, "chat": GROUP, "text": "http://x.y", "link_preview_options": {"url": "http://x.y"},
+            "from": {"id": 7, "is_bot": False, "first_name": "Оля"}}}, context={"bot": bot})
+        task = asyncio.create_task(dispatcher(slow)[1].feed_update(bot, update))
+        await stuck.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await store.count_documents({}) == 1
+        updates, again = dispatcher(quick)
+        await updates.read_again(again, bot)
+        assert read == [("http://x.y", 1, True)] and await store.count_documents({}) == 0
+        await store.insert_one({"_id": 6, "update": update.model_dump_json(exclude_unset=True), "restarts": 3})
+        await updates.read_again(again, bot)
+        assert len(read) == 1 and await store.count_documents({}) == 0
+    with_mia(run)

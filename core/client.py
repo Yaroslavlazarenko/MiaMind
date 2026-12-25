@@ -27,6 +27,7 @@ class Incoming:
     media: Optional[Media] = None
     photo_id: Optional[str] = None  # the client's id of an attached picture
     reply_text: str = ""            # the message this one answers
+    again: bool = False             # a restart interrupted the answer; the history may have the message already
 
 
 @dataclass
@@ -81,6 +82,10 @@ class ChatClient(ABC):
     def deliver(self, chat: Any, answer: Answer, reply_to: Optional[int] = None) -> AsyncIterator[Sent]:
         """Send an answer and yield every message as soon as it is out.
         Raises NotAllowed or NotDelivered if nothing could be sent."""
+
+    async def notify(self, chat_id: Any, text: str) -> None:
+        """Send a plain service message, for example to the owner. It is not part of the conversation."""
+        raise NotDelivered("This client cannot send service messages")
 
     async def can_send(self, chat_id: Any) -> bool:
         return True

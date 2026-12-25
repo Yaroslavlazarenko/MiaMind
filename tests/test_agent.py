@@ -138,7 +138,7 @@ def test_refused_message_leaves_the_history():
 def test_conversation_from_message_to_history():
     async def scenario(mia, client):
         for i, text in enumerate(["Привет", "как дела?"], 1):
-            mia.receive(client, "fake:1", False, "", Incoming(i, Person("fake:1", "Оля"), text, text, "2026-01-01 10:00"))
+            await mia.receive(client, "fake:1", False, "", Incoming(i, Person("fake:1", "Оля"), text, text, "2026-01-01 10:00"))
         await mia.wait("fake:1")
         chat = await mia.db.get_chat_context("fake:1")
         return client.sent, chat, mia.llm.requests
@@ -155,7 +155,7 @@ def test_conversation_from_message_to_history():
     ([RuntimeError("down"), say("Да")], "мия?", 1), ([RuntimeError("down")], "Ярослав, привет", 0)])
 def test_group(replies, text, answers):
     async def scenario(mia, client):
-        mia.receive(client, "fake:g", True, "Группа", Incoming(1, Person("fake:1", "Оля"), text, f"[Оля]: {text}", "2026-01-01 10:00"))
+        await mia.receive(client, "fake:g", True, "Группа", Incoming(1, Person("fake:1", "Оля"), text, f"[Оля]: {text}", "2026-01-01 10:00"))
         await mia.wait("fake:g")
         return client.sent, (await mia.db.get_chat_context("fake:g")), mia.llm.requests
     sent, chat, requests = with_mia(scenario, *replies, connectors=[Demo()])

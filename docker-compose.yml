@@ -5,6 +5,7 @@ services:
       - MONGO_URI=mongodb://mongodb:27017
       - MONGO_DB_NAME=${MONGO_DB_NAME:-gemini_bot}
       - BOT_TOKEN=${BOT_TOKEN}
+      - OWNER_CHAT=${OWNER_CHAT:-}
       - CLIENTS=${CLIENTS:-telegram}
       - CONNECTORS=${CONNECTORS:-}
       - MODEL=${MODEL:-}
@@ -27,6 +28,7 @@ services:
     depends_on:
       - mongodb
       - music-mcp
+    stop_grace_period: 30s
     restart: unless-stopped
 
   music-mcp:

@@ -137,13 +137,13 @@ class Receiver:
     async def _chat(self, m: Message) -> Any:
         return await self._mia.open_chat(m.chat.id, _is_group(m), m.chat.title or "", person(m))
 
-    def _pass_on(self, m: Message, text: str, db_text: str, picture: Optional[Media] = None) -> None:
+    async def _pass_on(self, m: Message, text: str, db_text: str, picture: Optional[Media] = None) -> None:
         intro = introduction(m, self._client.bot.id)
         if m.is_topic_message and m.message_thread_id:
             self._client.remember_thread(m.chat.id, m.message_id, m.message_thread_id)
         replied = m.reply_to_message
         file = attachment(m)
-        self._mia.receive(self._client, m.chat.id, _is_group(m), m.chat.title or "", Incoming(
+        await self._mia.receive(self._client, m.chat.id, _is_group(m), m.chat.title or "", Incoming(
             message_id=m.message_id, sender=person(m), timestamp=clock.stamp(m.date),
             text=f"{intro}{text}".strip(), db_text=f"{intro}{db_text}".strip(), media=picture,
             photo_id=file.file_id if file and file.kind in ("photo", "image document") else None,
@@ -161,27 +161,27 @@ class Receiver:
             return
         chat = await self._chat(m)
         if not chat.is_disabled and chat.responds_to("text"):
-            self._pass_on(m, m.text, m.text)
+            await self._pass_on(m, m.text, m.text)
 
     async def on_media(self, m: Message) -> None:
         if self._is_repeated(m) or (await self._chat(m)).is_disabled:
             return
         if m.sticker:
             about = f"*(Пользователь отправил стикер: {await self._client.stickers.describe(m.sticker)})*"
-            return self._pass_on(m, about, about)
+            return await self._pass_on(m, about, about)
         file = attachment(m)
         if not file:
-            return self._on_unknown_document(m)
+            return await self._on_unknown_document(m)
         try:
             await (self._on_recording(m, file) if file.mime.startswith(("audio/", "video/")) else self._on_picture(m, file))
         except Exception as e:
             logger.error(f"Could not read a {file.kind}: {e}", exc_info=True)
-            self._on_unreadable(m, file)
+            await self._on_unreadable(m, file)
 
-    def _on_unknown_document(self, m: Message) -> None:
+    async def _on_unknown_document(self, m: Message) -> None:
         name = m.document.file_name or m.document.mime_type or "document"
         caption = m.caption or ""
-        self._pass_on(m, f"📄 [Файл: {name} — неподдерживаемый формат]\n{caption}",
+        await self._pass_on(m, f"📄 [Файл: {name} — неподдерживаемый формат]\n{caption}",
                       f"*(User sent an unsupported document: {name})*" + (f"\nCaption: {caption}" if caption else ""))
 
     async def _on_picture(self, m: Message, file: Attachment) -> None:
@@ -192,9 +192,9 @@ class Receiver:
         else:
             data = await media.image(self._client.bot, file.file_id)
         if not data:
-            return self._on_unreadable(m, file)
+            return await self._on_unreadable(m, file)
         label = (f"📄 [PDF: {file.name}]" if file.name else "📄 [PDF]") if pdf else ""
-        self._pass_on(m, f"{label}\n{m.caption or ''}".strip(), self._record(m, file),
+        await self._pass_on(m, f"{label}\n{m.caption or ''}".strip(), self._record(m, file),
                       Media(data, file.mime if pdf else "image/jpeg"))
 
     async def _on_recording(self, m: Message, file: Attachment) -> None:
@@ -205,9 +205,9 @@ class Receiver:
             sound = await media.sound_of_video(bot, file.file_id, file.size) if m.video and self._speech.is_configured else None
             speech = await self._speech.transcribe_audio(sound) if sound else None
             if not speech:
-                return self._on_unreadable(m, file)
+                return await self._on_unreadable(m, file)
             caption = f"\nCaption: {m.caption}" if m.caption else ""
-            return self._pass_on(
+            return await self._pass_on(
                 m, "[SYSTEM: Пользователь отправил видео, но оно слишком большое и ты не можешь его увидеть. Однако удалось извлечь аудиодорожку. "
                    f"Скажи пользователю что видео ты не увидела, но звук услышала. Вот транскрипция аудио:]\n🎤 [Аудио из видео]: {speech}{caption}",
                 f"*(Пользователь отправил большое видео. FileID: {file.file_id}. Извлечена аудиодорожка)*\n🎤 [Аудио]: {speech}{caption}")
@@ -216,11 +216,11 @@ class Receiver:
         said = f"{VOICE_MARKS[language(m)]}: {speech}" if speech else ""
         if m.voice:
             text = said or "🎤 [Пустое голосовое]"
-            return self._pass_on(m, text, text)
+            return await self._pass_on(m, text, text)
         # Both what was written and what was said
         text = "\n".join(t for t in (m.caption, said) if t)
         visuals = await self._describe_note(data) if m.video_note else ""
-        self._pass_on(m, text, self._record(m, file, text, visuals), Media(data, file.mime))
+        await self._pass_on(m, text, self._record(m, file, text, visuals), Media(data, file.mime))
 
     async def _describe_note(self, data: bytes) -> str:
         llm = self._mia.llm
@@ -243,7 +243,7 @@ class Receiver:
         text = m.caption if text is None else text
         return f"*(User sent a {file.kind}{name}. FileID: {file.file_id}{seen})*" + (f"\nCaption/Audio: {text}" if text else "")
 
-    def _on_unreadable(self, m: Message, file: Attachment) -> None:
+    async def _on_unreadable(self, m: Message, file: Attachment) -> None:
         replied = m.reply_to_message.from_user if m.reply_to_message else None
         to_mia = mentions_mia(m.caption or "", self._client.handle) or (replied and replied.id == self._client.bot.id)
         if _is_group(m) and not to_mia:
@@ -251,11 +251,11 @@ class Receiver:
             return
         if file.size > file.limit:
             megabytes = f"{file.limit / 1024 / 1024:.1f}".removesuffix(".0")
-            self._pass_on(
+            await self._pass_on(
                 m, f"[SYSTEM: The user attempted to send a {file.kind}, but it was over the {megabytes}MB limit. Please inform the user playfully that the file is too large for you to process.]",
                 f"*(User attempted to send a {file.kind} but it was too large)*")
         else:
-            self._pass_on(
+            await self._pass_on(
                 m, f"[SYSTEM: The user sent a {file.kind} ({file.name or 'no name'}), but downloading it from Telegram failed. Please let them know it couldn't be loaded.]",
                 f"*(User sent a {file.kind} ({file.name or 'no name'}), but download failed)*")
 

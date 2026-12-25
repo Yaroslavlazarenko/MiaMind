@@ -17,6 +17,7 @@ from clients.telegram.formatting import is_permission_error
 from clients.telegram.incoming import Receiver
 from clients.telegram.stickers import Stickers
 from clients.telegram.tools import TelegramTools
+from clients.telegram.updates import Updates
 from core.client import Answer, ChatClient, File, NotAllowed
 from core.tools import Context
 
@@ -43,20 +44,24 @@ class TelegramClient(ChatClient):
         self.avatars = Avatars(self.bot, mia.db, mia.llm)
         self._db = mia.db
         self._dispatcher = Dispatcher()
+        self._updates = Updates(mia.db)
+        self._dispatcher.update.outer_middleware(self._updates)
         self._dispatcher.include_router(Receiver(self, mia, transcription).router)
         self._permissions: dict = {}  # chat id -> (allowed, valid until)
         self._threads: OrderedDict = OrderedDict()  # (chat id, message id) -> forum topic
 
     async def run(self) -> None:
         self.handle = f"@{(await self.bot.get_me()).username}"
-        sync = asyncio.create_task(self.stickers.sync(await self._db.get_system_settings()))
+        background = [asyncio.create_task(self.stickers.sync(await self._db.get_system_settings())),
+                      asyncio.create_task(self._updates.read_again(self._dispatcher, self.bot))]
         try:
             logger.info(f"Listening to Telegram as {self.handle}")
             await self._dispatcher.start_polling(
-                self.bot, handle_signals=False, close_bot_session=False,
+                self.bot, handle_signals=False, close_bot_session=False, tasks_shutdown_timeout=2,
                 allowed_updates=self._dispatcher.resolve_used_update_types())
         finally:
-            sync.cancel()
+            for task in background:
+                task.cancel()
 
     async def stop(self) -> None:
         try:
@@ -82,6 +87,9 @@ class TelegramClient(ChatClient):
         except NotAllowed:
             self._permissions[chat.id] = (False, time.monotonic() + 180)
             raise
+
+    async def notify(self, chat_id: Any, text: str) -> None:
+        await self.bot.send_message(chat_id, text, parse_mode=None)
 
     async def can_send(self, chat_id: int) -> bool:
         allowed, until = self._permissions.get(chat_id, (True, 0.0))

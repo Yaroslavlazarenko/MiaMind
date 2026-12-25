@@ -35,7 +35,7 @@ class ConsoleClient(ChatClient):
         threading.Thread(target=self._read, args=(asyncio.get_running_loop(),), daemon=True).start()
         while (line := await self._typed.get()) is not None:
             if text := line.strip():
-                self._mia.receive(self, self._chat_id, False, "", Incoming(
+                await self._mia.receive(self, self._chat_id, False, "", Incoming(
                     self._next_id(), Person(self._chat_id, "Гость"), text, text, timestamp=clock.stamp(clock.now())))
         await self._mia.wait(self._chat_id)
 

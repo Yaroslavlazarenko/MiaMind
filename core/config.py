@@ -12,6 +12,7 @@ class Config(BaseSettings):
     connectors: str = ""
 
     bot_token: str = ""
+    owner_chat: str = ""  # where Mia reports errors: your Telegram id; she must know this chat already
 
     # `provider:model`, for example `anthropic:claude-opus-5-6`; without a provider it is a Gemini model.
     # The light model decides whether to answer in groups and writes summaries.

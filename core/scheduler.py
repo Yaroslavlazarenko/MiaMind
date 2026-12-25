@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 # A failed run is repeated after these delays (minutes); then a recurring task waits for its next regular time
 RETRY_DELAYS_MINUTES = (2, 10, 30)
 MIN_INTERVAL_MINUTES = 30
+MAX_RUN_SECONDS = 20 * 60  # one task that hangs must not stop all the others
 
 # Only a message that consists of nothing else stops a recurring task. Anything longer is for the model,
 # which has delete_scheduled_task: "stop" inside a sentence must not cancel somebody's reminder.
@@ -199,7 +200,10 @@ class Scheduler:
 
                 for task in due_tasks:
                     try:
-                        await self._execute_scheduled_task(task)
+                        await asyncio.wait_for(self._execute_scheduled_task(task), MAX_RUN_SECONDS)
+                    except asyncio.TimeoutError:
+                        logger.error(f"Scheduled task {task.get('_id')} took too long and was given up")
+                        await self._reschedule_failed(task, "Took too long")
                     except Exception as te:
                         logger.error(f"Error executing scheduled task {task.get('_id')}: {te}", exc_info=True)
 
