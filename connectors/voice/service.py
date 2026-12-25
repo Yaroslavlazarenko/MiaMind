@@ -1,6 +1,5 @@
 import logging
 import asyncio
-import os
 import re
 import base64
 from typing import Optional
@@ -34,24 +33,16 @@ class TTSService:
     # gemini-live-1 (BidiGenerateContent) is the only Gemini path that actually applies
     # speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName (verified: Puck measures ~147 Hz vs
     # Fola ~187 Hz), and it reads the script verbatim, so long podcasts go through it.
-    # Mia always goes through the universal-gateway `gemini-audio` alias: on the Live WebSocket
-    # path the gateway resolves it to gemini-live-1 first (honours the voice), on HTTP it stays
-    # gemini-audio. Keeping one alias name means routing changes never need a bot release.
-    LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-audio")
-    LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", "Fola")
     LIVE_CHUNK_CHARS = 700
     LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-    # Edge-TTS is intermittently blocked from the Oracle IP directly, so retry through SOCKS tunnels.
-    EDGE_TTS_PROXY_CHAIN = tuple(
-        p.strip() for p in os.environ.get(
-            "EDGE_TTS_PROXY_CHAIN", ",socks5://172.17.0.1:1086"
-        ).split(",")
-    )
     MALE_VOICE_HINTS = ("male", "man", "guy", "boy", "puck", "charon", "fenrir", "zephyr", "orus")
 
     def __init__(self, config):
         self.base_url = (config.gemini_base_url or "https://generativelanguage.googleapis.com").rstrip("/")
         self.api_key = config.gemini_api_key
+        self.live_model, self.live_voice, self.speech_model = config.live_model, config.live_voice, config.speech_model
+        # Edge-TTS blocks the addresses of some servers: first directly, then through the proxies
+        self.edge_proxies = ["", *(p.strip() for p in config.edge_tts_proxies.split(",") if p.strip())]
 
     @property
     def is_configured(self) -> bool:
@@ -231,7 +222,7 @@ class TTSService:
 
         # 1. Long form audio -> Gemini Live: the only path where the requested voice is honoured,
         #    so every chunk is spoken by exactly the same speaker (no male-voice roulette).
-        if is_long:
+        if is_long or not self.speech_model:
             try:
                 pcm_bytes = await self._generate_live_pcm(clean_text, voice=voice, instruction=custom_instruction)
                 if pcm_bytes:
@@ -259,12 +250,12 @@ class TTSService:
                     raise Exception("ffmpeg PCM->OGG conversion failed for Live audio")
             except Exception as e:
                 logger.warning(
-                    f"⚠️ Gemini Live TTS failed ({type(e).__name__}: {e}), falling back to gateway TTS"
+                    f"⚠️ Gemini Live TTS failed ({type(e).__name__}: {e}), trying the next way"
                 )
 
         # 2. Gateway Gemini TTS in a single request (stable speaker inside one generation)
         attempt = 0
-        while attempt < self.VOICE_MAX_ATTEMPTS:
+        while self.speech_model and attempt < self.VOICE_MAX_ATTEMPTS:
             attempt += 1
             try:
                 pcm_bytes = await self._generate_gateway_audio(
@@ -395,7 +386,7 @@ class TTSService:
         elif base.startswith("http://"):
             base = "ws://" + base[len("http://"):]
         # The gateway reads the requested model from `?model=` and resolves aliases from it.
-        return f"{base}{self.LIVE_WS_PATH}?model={self.LIVE_MODEL}"
+        return f"{base}{self.LIVE_WS_PATH}?model={self.live_model}"
 
     def _live_voice_name(self, voice: Optional[str]) -> str:
         raw = (voice or "").strip()
@@ -406,7 +397,7 @@ class TTSService:
             return "Fola"
         if raw and "Neural" not in raw and " " not in raw:
             return raw  # explicit prebuilt voice name, e.g. Aoede
-        return self.LIVE_VOICE
+        return self.live_voice
 
     @staticmethod
     def _detect_live_lang(text: str) -> str:
@@ -513,7 +504,7 @@ class TTSService:
         for attempt in range(3):
             setup = {
                 "setup": {
-                    "model": f"models/{self.LIVE_MODEL}",
+                    "model": f"models/{self.live_model}",
                     "generationConfig": {
                         "responseModalities": ["AUDIO"],
                         "speechConfig": {
@@ -611,7 +602,7 @@ class TTSService:
         return b"".join(pcm_parts)
 
     async def _generate_gateway_audio(self, text: str, voice: Optional[str] = None, style: Optional[str] = None) -> Optional[bytes]:
-        url = f"{self.base_url}/v1beta/models/gemini-audio:generateContent"
+        url = f"{self.base_url}/v1beta/models/{self.speech_model}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key,
@@ -644,7 +635,7 @@ class TTSService:
             data = resp.json()
             candidates = data.get("candidates", [])
             if not candidates:
-                raise Exception("No candidates returned from gemini-audio")
+                raise Exception("No candidates returned from the speech model")
 
             parts = candidates[0].get("content", {}).get("parts", [])
             for p in parts:
@@ -679,7 +670,7 @@ class TTSService:
         """Synthesize one chunk with Edge-TTS (direct, then through the proxy chain) as 24kHz s16le mono PCM."""
         mp3_bytes = b""
         last_err: Optional[Exception] = None
-        for proxy in self.EDGE_TTS_PROXY_CHAIN:
+        for proxy in self.edge_proxies:
             for attempt in range(2):
                 mp3_bytes = b""
                 try:

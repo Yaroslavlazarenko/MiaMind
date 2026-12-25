@@ -11,7 +11,7 @@ value() { sed -n "s/^$1=//p" .env | tail -n 1 | tr -d "\r\"'"; }
 look() {
     problem=""
     restarts=0
-    for service in mongodb music-mcp bot; do
+    for service in $(docker compose config --services 2>/dev/null || echo mongodb bot); do
         id=$(docker compose ps -aq "$service" 2>/dev/null | head -n 1)
         now=$([ -n "$id" ] && docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id" 2>/dev/null)
         case "$now" in

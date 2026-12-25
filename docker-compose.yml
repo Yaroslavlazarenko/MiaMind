@@ -4,20 +4,23 @@ services:
     environment:
       - MONGO_URI=mongodb://mongodb:27017
       - MONGO_DB_NAME=${MONGO_DB_NAME:-gemini_bot}
-      - BOT_TOKEN=${BOT_TOKEN}
+      - BOT_TOKEN=${BOT_TOKEN:-}
       - OWNER_CHAT=${OWNER_CHAT:-}
       - CLIENTS=${CLIENTS:-}
       - DISCORD_TOKEN=${DISCORD_TOKEN:-}
-      - LIVE_MODEL=${LIVE_MODEL:-gemini-live}
+      - LIVE_MODEL=${LIVE_MODEL:-gemini-live-1}
       - LIVE_VOICE=${LIVE_VOICE:-Fola}
+      - IMAGE_MODEL=${IMAGE_MODEL:-gemini-3.1-flash-image}
+      - SPEECH_MODEL=${SPEECH_MODEL:-}
+      - EDGE_TTS_PROXIES=${EDGE_TTS_PROXIES:-}
       - CONNECTORS=${CONNECTORS:-}
       - MODEL=${MODEL:-}
       - LIGHT_MODEL=${LIGHT_MODEL:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_API_KEYS=${GEMINI_API_KEYS:-}
       - GEMINI_BASE_URL=${GEMINI_BASE_URL:-}
-      - GEMINI_API_MODEL=${GEMINI_API_MODEL:-gemini-3.5-flash}
-      - GEMINI_GATEKEEPER_MODEL=${GEMINI_GATEKEEPER_MODEL:-gemini-3.1-flash-lite}
+      - GEMINI_API_MODEL=${GEMINI_API_MODEL:-gemini-3.8-flash}
+      - GEMINI_GATEKEEPER_MODEL=${GEMINI_GATEKEEPER_MODEL:-gemini-3.5-flash-lite}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
@@ -30,18 +33,19 @@ services:
       - gemini_shared_media:/tmp/gemini_media
     depends_on:
       - mongodb
-      - music-mcp
     stop_grace_period: 30s
     restart: unless-stopped
 
+  # Composes songs; only with COMPOSE_PROFILES=songs, see "Settings" in the README
   music-mcp:
+    profiles: ["songs"]
     build: .
     command: ["python", "music_mcp_server.py"]
     environment:
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
-      - GEMINI_BASE_URL=${GEMINI_BASE_URL}
-      - GEMINI_WEB_API_KEY=${GEMINI_WEB_API_KEY}
-      - GEMINI_WEB_CHAT_URL=https://gemini-web-proxy.ainetwork.qzz.io/v1/chat/completions
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_BASE_URL=${GEMINI_BASE_URL:-}
+      - GEMINI_WEB_API_KEY=${GEMINI_WEB_API_KEY:-}
+      - GEMINI_WEB_CHAT_URL=${GEMINI_WEB_CHAT_URL:-}
       - MUSIC_MEDIA_DIR=/tmp/gemini_media
       - MUSIC_MCP_PORT=8012
       - MUSIC_MCP_PUBLIC_URL=http://music-mcp:8012

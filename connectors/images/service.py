@@ -80,7 +80,7 @@ class ImageGenerationService:
             raise ValueError("GEMINI_API_KEY is not set")
         self.base_url = (config.gemini_base_url or "https://generativelanguage.googleapis.com").rstrip("/")
         self.api_key = config.gemini_api_key
-        self.model_name = "gemini-image"
+        self.model_name = config.image_model
 
     async def generate_image(
         self,
@@ -89,7 +89,7 @@ class ImageGenerationService:
         aspect_ratio: str = "auto",
         image_size: str = "auto",
     ) -> bytes:
-        """Generate image using Google gemini-3.1-flash-image via internal proxy.
+        """Generate an image with the model in IMAGE_MODEL.
         Supports text-to-image, image-to-image (with reference photo), exact aspect ratios, and resolution tiers.
         """
         clean_prompt = prompt.strip()

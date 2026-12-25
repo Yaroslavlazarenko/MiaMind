@@ -24,12 +24,10 @@ logger = logging.getLogger("music-mcp")
 MEDIA_DIR = Path(os.getenv("MUSIC_MEDIA_DIR", "/tmp/gemini_media"))
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
-GEMINI_WEB_CHAT_URL = os.getenv(
-    "GEMINI_WEB_CHAT_URL",
-    "https://gemini-web-proxy.ainetwork.qzz.io/v1/chat/completions",
-)
-GEMINI_WEB_API_KEY = os.getenv("GEMINI_WEB_API_KEY") or os.getenv("GEMINI_API_KEY", "")
-GEMINI_GATEWAY_BASE = (os.getenv("GEMINI_BASE_URL") or "https://universal-gateway.ainetwork.qzz.io").rstrip("/")
+# An address with the OpenAI chat API that offers the model `gemini-music`. There is no default: keys go there
+GEMINI_WEB_CHAT_URL = os.getenv("GEMINI_WEB_CHAT_URL", "")
+GEMINI_WEB_API_KEY = os.getenv("GEMINI_WEB_API_KEY", "")
+GEMINI_GATEWAY_BASE = (os.getenv("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com").rstrip("/")
 GEMINI_GATEWAY_KEY = os.getenv("GEMINI_API_KEY", "")
 PUBLIC_BASE_URL = os.getenv("MUSIC_MCP_PUBLIC_URL", "http://127.0.0.1:8012").rstrip("/")
 PORT = int(os.getenv("MUSIC_MCP_PORT", "8012"))
@@ -105,7 +103,7 @@ async def _rephrase_style_via_gateway(client: httpx.AsyncClient, raw_prompt: str
     if not GEMINI_GATEWAY_KEY:
         return _sanitize_music_prompt(raw_prompt, lyrics)
     try:
-        url = f"{GEMINI_GATEWAY_BASE}/v1beta/models/gemini-fast:generateContent"
+        url = f"{GEMINI_GATEWAY_BASE}/v1beta/models/gemini-3.5-flash-lite:generateContent"
         resp = await client.post(
             url,
             headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_GATEWAY_KEY},
@@ -224,6 +222,8 @@ async def generate_music(
     """
     if not (prompt or "").strip():
         return json.dumps({"status": "error", "error": "Prompt cannot be empty."})
+    if not GEMINI_WEB_CHAT_URL:
+        return json.dumps({"status": "error", "error": "Composing music is not set up: GEMINI_WEB_CHAT_URL is missing."})
 
     _cleanup_old_files()
     clean_prompt = _sanitize_music_prompt(prompt, lyrics)

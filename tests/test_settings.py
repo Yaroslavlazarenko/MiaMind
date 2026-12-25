@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 import pytest
 
 import manage
@@ -23,3 +26,14 @@ def test_good_values(name, raw, value):
 def test_bad_values_are_refused(name, raw):
     with pytest.raises(ValueError):
         manage.new_value(SETTINGS, name, raw)
+
+
+def test_example_env_and_compose_belong_together():
+    root = Path(__file__).parent.parent
+    compose = (root / "docker-compose.yml").read_text()
+    example = set(re.findall(r"^([A-Z_]+)=", (root / ".env.example").read_text(), re.M))
+    used = set(re.findall(r"\$\{([A-Z_]+)", compose))
+    older = {"GEMINI_API_MODEL", "GEMINI_GATEKEEPER_MODEL"}
+    assert example - used == {"COMPOSE_PROFILES"} and used - example == older
+    assert all(f"${{{name}:-" in compose for name in used)  # nothing has to be set
+    assert "https://" not in compose  # keys must not go to an address that nobody has chosen

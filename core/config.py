@@ -29,12 +29,15 @@ class Config(BaseSettings):
     anthropic_base_url: str | None = None
 
     # Older names of the two model settings
-    gemini_api_model: str = "gemini-3.5-flash"
-    gemini_gatekeeper_model: str = "gemini-3.1-flash-lite"
+    gemini_api_model: str = "gemini-3.8-flash"
+    gemini_gatekeeper_model: str = "gemini-3.5-flash-lite"
 
-    # Talking aloud in voice channels
-    live_model: str = "gemini-live"
+    # Speech in voice channels and in voice messages
+    live_model: str = "gemini-live-1"
     live_voice: str = "Fola"
+    speech_model: str = ""  # a gateway's own model for short voice messages; without it the live model speaks them
+    edge_tts_proxies: str = ""  # tried in turn when the spare voice cannot be reached directly
+    image_model: str = "gemini-3.1-flash-image"
 
     groq_api_key: str = ""  # speech recognition
     mcp_servers_config: str = "{}"
