@@ -12,6 +12,7 @@ from typing import Optional
 
 import httpx
 from fastmcp import FastMCP
+from mcp.types import Icon
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 
@@ -32,7 +33,13 @@ GEMINI_GATEWAY_KEY = os.getenv("GEMINI_API_KEY", "")
 PUBLIC_BASE_URL = os.getenv("MUSIC_MCP_PUBLIC_URL", "http://127.0.0.1:8012").rstrip("/")
 PORT = int(os.getenv("MUSIC_MCP_PORT", "8012"))
 
-mcp = FastMCP("GeminiMusicMCP")
+# MCP 2025-11-25 / SEP-973 icons (theme-neutral rounded-square SVG badges)
+_ICONS = {
+    "server": [Icon(src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCIgd2lkdGg9IjQ4IiBoZWlnaHQ9IjQ4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9Im1zIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iI2VjNDg5OSIvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iIzhiNWNmNiIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI0OCIgaGVpZ2h0PSI0OCIgcng9IjEyIiBmaWxsPSJ1cmwoI21zKSIvPjxwYXRoIGQ9Ik0yMCAzMVYxNmwxNS0zdjE1IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PGNpcmNsZSBjeD0iMTYuNSIgY3k9IjMxLjUiIHI9IjQiIGZpbGw9IiNmZmYiLz48Y2lyY2xlIGN4PSIzMS41IiBjeT0iMjguNSIgcj0iNCIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg==", mime_type="image/svg+xml", sizes=["any"])],
+    "generate_music": [Icon(src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCIgd2lkdGg9IjQ4IiBoZWlnaHQ9IjQ4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9Im1nIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iI2Y0M2Y1ZSIvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iI2VjNDg5OSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI0OCIgaGVpZ2h0PSI0OCIgcng9IjEyIiBmaWxsPSJ1cmwoI21nKSIvPjxwYXRoIGQ9Ik0yMSAzMVYxNWwxMi0yLjVWMjgiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIyLjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxjaXJjbGUgY3g9IjE3LjUiIGN5PSIzMS41IiByPSIzLjgiIGZpbGw9IiNmZmYiLz48Y2lyY2xlIGN4PSIyOS41IiBjeT0iMjguNSIgcj0iMy44IiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTEzIDEzYy40IDIgMS44IDMuNCAzLjggMy44LTIgLjQtMy40IDEuOC0zLjggMy44LS40LTItMS44LTMuNC0zLjgtMy44IDItLjQgMy40LTEuOCAzLjgtMy44eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg==", mime_type="image/svg+xml", sizes=["any"])],
+}
+
+mcp = FastMCP("GeminiMusicMCP", icons=_ICONS["server"])
 
 
 def _cleanup_old_files(max_age_sec: int = 86400) -> None:
@@ -202,7 +209,7 @@ def _tag_and_probe_mp3(raw_bytes: bytes, out_path: Path, title: str, performer: 
     return duration_str
 
 
-@mcp.tool(name="generate_music")
+@mcp.tool(name="generate_music", icons=_ICONS["generate_music"])
 async def generate_music(
     prompt: str,
     title: str = "",
