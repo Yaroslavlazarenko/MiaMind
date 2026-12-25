@@ -14,10 +14,12 @@ from core.voice_chat import VoiceChat
 logger = logging.getLogger(__name__)
 
 PIECE_SECONDS = 0.04
-TAIL_SECONDS = 1.2           # silence after speech: this is how the model hears that somebody has finished
+LEAD_SECONDS = 0.4           # silence put before speech: the model understands clipped first words better
+TAIL_SECONDS = 0.8           # silence after speech before it counts as finished; shorter pauses belong to the phrase
 ALONE_SECONDS = 60           # nobody else is in the channel
 QUIET_SECONDS = 20 * 60      # nobody says anything
 KEYS_SECONDS = 8             # to agree on the keys; a greeting before that would be lost
+RESTART = "you were restarted for technical reasons; nobody sent you away"
 LOST_SECONDS = 45            # the connection is gone, or somebody has thrown Mia out
 
 
@@ -30,6 +32,8 @@ class Call:
         self.chat = VoiceChat(mia, mia.live, client, f"discord:{channel.id}", f"{channel.guild.name} / {channel.name}",
                               self.mouth, self.people)
         self._leaving = False
+        self.ended = ""  # why, for Mia
+        self.song = None  # what was playing then
 
     def people(self) -> list:
         return [person(m) for m in self.connection.channel.members if not m.bot]
@@ -44,7 +48,9 @@ class Call:
             talking.cancel()
             result = (await asyncio.gather(talking, return_exceptions=True))[0]
             if isinstance(result, Exception):
-                logger.error(f"The conversation in {self.channel} ended: {result}")
+                self.ended = "your voice broke down because of a technical problem"
+                logger.critical(f"The conversation in {self.channel} ended: {result}")
+            self.song = self.mouth.status()["playing"]
             self.mouth.close()
             logger.info(f"Left {self.channel}. Packets: {dict(self.connection.counts)}")
             await self.connection.disconnect(force=True)
@@ -71,7 +77,10 @@ class Call:
             now = time.monotonic()
             next_at = max(next_at, now - 0.5)  # after a hiccup do not hurry through everything that was missed
             sound, speakers = self.connection.take(samples)
+            self.mouth.listening = bool(speakers)
             if sound:
+                if not spoke_at:
+                    self.chat.quiet(bytes(int(RATE * LEAD_SECONDS) * 2))
                 names = {m.id: m.display_name for m in self.connection.channel.members}
                 self.chat.hear(sound, [names[s] for s in speakers if s in names])
                 spoke_at = now
@@ -89,14 +98,18 @@ class Call:
             if self._leaving:  # after the goodbye is spoken
                 left_at = left_at or now
                 if (self.mouth.is_empty and now - left_at > 4) or now - left_at > 20:
+                    self.ended = "you were asked to leave, or the conversation was over"
                     return
             if self.connection.is_connected():
                 connected_at = now
             if now - connected_at > LOST_SECONDS:
                 logger.info(f"The connection to {self.channel} is gone")
+                self.ended = "the connection was lost, or somebody disconnected you"
                 return
             if now - company_at > ALONE_SECONDS or now - max(self.chat.last_sound, quiet_since) > QUIET_SECONDS:
                 logger.info(f"Leaving {self.channel}: nobody is talking")
+                self.ended = ("you were alone there for a minute" if now - company_at > ALONE_SECONDS
+                              else f"nobody had said anything for {QUIET_SECONDS // 60} minutes")
                 return
 
 
@@ -128,7 +141,7 @@ class Voice:
             return "You are entering a channel on this server right now."
         self._joining.add(guild_id)
         try:
-            await self.leave(guild_id, at_once=True)
+            await self.leave(guild_id, "you were called to another channel")
             connection = await channel.connect(cls=Ears, timeout=30, self_deaf=False)
         except Exception as e:
             logger.error(f"Could not enter {channel}: {e!r}")
@@ -136,11 +149,18 @@ class Voice:
         finally:
             self._joining.discard(guild_id)
         call = Call(self._mia, self._client, channel, connection)
-        task = asyncio.create_task(call.run(occasion))
+        await self._client.remember_call(guild_id, channel.name)
+        task = asyncio.create_task(self._run(guild_id, call, occasion))
         self._calls[guild_id] = (call, task)
         task.add_done_callback(lambda t: self._ended(guild_id, t))
         logger.info(f"Entered the voice channel {channel}")
         return ""
+
+    async def _run(self, guild_id: int, call: Call, occasion: str) -> None:
+        try:
+            await call.run(occasion)
+        finally:
+            await self._client.remember_call(guild_id, call.channel.name, call.ended or "of a technical problem", call.song)
 
     def _ended(self, guild_id: int, task: asyncio.Task) -> None:
         if self._calls.get(guild_id, (None, None))[1] is task:
@@ -148,11 +168,13 @@ class Voice:
         if not task.cancelled() and task.exception():
             logger.error(f"A voice call broke: {task.exception()!r}")
 
-    async def leave(self, guild_id: int, at_once: bool = False) -> bool:
+    async def leave(self, guild_id: int, at_once: str = "") -> bool:
+        """After a goodbye, or at once for the given reason."""
         call, task = self._calls.get(guild_id, (None, None))
         if not call:
             return False
         if at_once:
+            call.ended = at_once
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         else:
@@ -160,7 +182,7 @@ class Voice:
         return True
 
     async def close(self) -> None:
-        await asyncio.gather(*(self.leave(guild_id, at_once=True) for guild_id in list(self._calls)))
+        await asyncio.gather(*(self.leave(guild_id, RESTART) for guild_id in list(self._calls)))
 
 
 def person(user: Any) -> Person:

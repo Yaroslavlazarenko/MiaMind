@@ -109,7 +109,7 @@ A server that needs files from the chat can mount the volume `gemini_shared_medi
 
 - **Restart or crash.** Unanswered messages are kept in the database, and Mia answers them after the start.
 - **Hang.** Mia ends herself after two minutes without a sign of life, and Docker starts her again.
-- **Errors.** Mia writes to `OWNER_CHAT` (your Telegram id), once per problem.
+- **Serious errors.** If Mia cannot answer, a key or limit fails, or a client is gone, she writes to `OWNER_CHAT` (your Telegram id), once per problem. Everything else is only in the log.
 - **Mia cannot start at all.** `scripts/watch.sh BACKUP_DIRECTORY` tells you instead of her; run it every 5 minutes from cron.
 
 ## Tests

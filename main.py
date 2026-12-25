@@ -55,7 +55,7 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
         try:
             await llm.sees("image/jpeg", role)
         except ValueError as e:
-            logger.error(f"The {role} model cannot be used: {e}")
+            logger.critical(f"The {role} model cannot be used: {e}")
 
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -87,7 +87,7 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
             try:
                 await asyncio.wait_for(task, timeout=5)
             except Exception as e:
-                logger.error(f"Client {task.get_name()} ended with an error: {e!r}")
+                logger.critical(f"Client {task.get_name()} ended with an error: {e!r}")
                 failed = True
         await mia.close()
         if alerts:

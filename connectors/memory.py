@@ -72,13 +72,13 @@ class Memory(Connector):
         parts = [RULES]
         if ctx.sender:
             try:
-                facts = await ctx.db.get_user_facts(ctx.sender.id, ctx.chat.id)
+                facts = await ctx.db.get_user_facts(ctx.sender.id, ctx.chat.id, also=ctx.nearby)
                 known = "\n".join(_fact_line(f) for f in facts) or "No known facts yet."
             except Exception as e:
                 logger.error(f"Could not load facts: {e}")
                 known = "Error loading facts."
             parts.append(f"Known permanent facts about this user (ID {ctx.sender.id}):\n{known}")
-        topics = await ctx.db.get_auto_memory_topics(ctx.chat.id)
+        topics = await ctx.db.get_auto_memory_topics(ctx.chat.id, also=ctx.nearby)
         if topics:
             lines = [f"- **{t.get('topic', '')}**" + (f": {t['preview']}" if t.get("preview") else "") for t in topics]
             parts.append(
@@ -121,7 +121,7 @@ class Memory(Connector):
     async def _contradiction(self, ctx: Context, user_id, fact: str) -> str:
         """The known fact that the new one contradicts, or an empty string."""
         try:
-            known = await ctx.db.get_user_facts(user_id, ctx.chat.id)
+            known = await ctx.db.get_user_facts(user_id, ctx.chat.id, also=ctx.nearby)
             check = await self._gatekeeper.check_fact(known, fact) if known else None
             return check.contradicted_fact if check and check.has_contradiction else ""
         except Exception as e:  # better a fact saved twice than one lost
@@ -144,7 +144,7 @@ class Memory(Connector):
         Args:
             user_id: The exact ID of the user.
         """
-        facts = await ctx.db.get_user_facts(user_id, ctx.chat.id)
+        facts = await ctx.db.get_user_facts(user_id, ctx.chat.id, also=ctx.nearby)
         return {"facts": [_fact_line(f, tags=False) for f in facts] or ["No known facts about this user."]}
 
     @tool
@@ -166,7 +166,7 @@ class Memory(Connector):
             content: A detailed description of your observation (up to ~500 words). Write naturally, as if keeping a personal diary. Include context, nuances, and anything that would help you understand this person/situation better in future conversations.
         """
         owner = ctx.sender.id if ctx.sender and not ctx.chat.is_group else None
-        await ctx.db.save_auto_memory(ctx.chat.id, owner, topic, content)
+        await ctx.db.save_auto_memory(ctx.chat.id, owner, topic, content, also=ctx.nearby)
         return {"result": f"Memory saved: '{topic}'"}
 
     @tool
@@ -175,7 +175,7 @@ class Memory(Connector):
         Args:
             topic: The topic label of the note to recall (as shown in your PERSONAL NOTES). Partial matches are supported.
         """
-        entry = await ctx.db.recall_auto_memory(ctx.chat.id, topic)
+        entry = await ctx.db.recall_auto_memory(ctx.chat.id, topic, also=ctx.nearby)
         if not entry:
             return {"error": f"No memory found for topic '{topic}'. Available topics are listed in your PERSONAL NOTES section."}
         updated = entry.get("updated_at")

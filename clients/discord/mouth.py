@@ -1,4 +1,4 @@
-"""Everything that is heard from Mia in a voice channel: her speech, and music that gets quieter while she speaks."""
+"""Everything that is heard from Mia in a voice channel: her speech, and music that gets quieter while somebody speaks."""
 import logging
 import threading
 from collections import deque
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 FRAME = discord.opus.Encoder.FRAME_SIZE  # 20 ms, 48 kHz stereo
 MAX_QUEUE = 50
 VOLUME = 40        # percent; songs are mastered much louder than a voice
-UNDER_SPEECH = 0.3  # what is left of the music while Mia speaks
+UNDER_SPEECH = 0.3  # what is left of the music while somebody speaks
 # With error correction, which discord.py switches on by itself, Opus treats everything as speech and spoils music
 CODEC = {"application": "audio", "fec": False, "expected_packet_loss": 0.01}
 FADE = 0.15        # how much of the way to the new loudness is made in one frame
@@ -45,6 +45,7 @@ class Mouth(discord.AudioSource, Stage):
         self._source: Any = None      # the opened first song
         self._paused = self._repeat = self._closed = False
         self._volume, self._gain = VOLUME, 0.0
+        self.listening = False  # people are speaking: less music gets into their microphones
 
     # --- speech ---
 
@@ -172,7 +173,7 @@ class Mouth(discord.AudioSource, Stage):
             self._waited = 0
             if not music:
                 return speech.ljust(FRAME, b"\0")
-            wanted = self._volume / 100 * (UNDER_SPEECH if speech else 1)
+            wanted = self._volume / 100 * (UNDER_SPEECH if speech or self.listening else 1)
             self._gain += (wanted - self._gain) * FADE
             mixed = np.frombuffer(music.ljust(FRAME, b"\0"), dtype=np.int16) * self._gain
             if speech:

@@ -54,7 +54,7 @@ class Gatekeeper:
         try:
             decision = await self._decide(ctx, text)
         except Exception as e:
-            logger.error(f"The gatekeeper is unavailable: {e}")
+            logger.critical(f"The gatekeeper is unavailable: {e}")
             decision = None
         if decision is None:
             return mentions_mia(text, getattr(ctx.client, "handle", ""))

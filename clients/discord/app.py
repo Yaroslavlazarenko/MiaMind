@@ -9,7 +9,7 @@ import discord
 
 from clients.discord import tools
 from clients.discord.delivery import deliver, file_id
-from clients.discord.voice import Voice, person
+from clients.discord.voice import RESTART, Voice, person
 from core import clock
 from core.client import Answer, ChatClient, File, Incoming, NotAllowed
 from core.llm import Media
@@ -92,13 +92,13 @@ class DiscordClient(ChatClient):
                     return
                 self._connection.result()
             except discord.LoginFailure:
-                logger.error("Discord does not accept DISCORD_TOKEN. Mia goes on without Discord")
+                logger.critical("Discord does not accept DISCORD_TOKEN. Mia goes on without Discord")
                 await self._stopped.wait()
             except discord.PrivilegedIntentsRequired:
-                logger.error("Switch on 'Message Content Intent' for the bot in the Discord Developer Portal and restart Mia")
+                logger.critical("Switch on 'Message Content Intent' for the bot in the Discord Developer Portal and restart Mia")
                 await self._stopped.wait()
             except Exception as e:
-                logger.error(f"The connection to Discord broke: {e!r}")
+                logger.critical(f"The connection to Discord broke: {e!r}")
             finally:
                 stopped.cancel()
             if not self._stopped.is_set():
@@ -119,6 +119,10 @@ class DiscordClient(ChatClient):
 
     async def on_ready(self) -> None:
         self.handle = f"@{self.bot.user.display_name}"
+        # Calls that nobody has ended: Mia crashed while she was in them. This also comes after a reconnect, when calls go on
+        for server in await self._servers.find({"call.left_at": None, "call.channel": {"$exists": True}}).to_list(None):
+            if not self.voice.call(server["_id"]):
+                await self.remember_call(server["_id"], server["call"]["channel"], RESTART)
         logger.info(f"Listening to Discord as {self.bot.user} on {len(self.bot.guilds)} server(s)")
 
     # --- messages ---
@@ -221,6 +225,23 @@ class DiscordClient(ChatClient):
         channel = self.bot.get_channel(_number(chat_id)) if str(chat_id).startswith("discord:") else None
         return getattr(channel, "guild", None)
 
+    def nearby(self, chat_id: Any) -> dict:
+        """The voice channels of the server for a text channel, and the text channels for a voice channel.
+        A closed channel is only known where the same people come in."""
+        here = self.bot.get_channel(_number(chat_id)) if str(chat_id).startswith("discord:") else None
+        guild = getattr(here, "guild", None)
+        if not guild:
+            return {}
+        here = getattr(here, "parent", None) or here  # a thread
+
+        def known_here(channel: Any) -> bool:
+            rights = channel.permissions_for(guild.default_role)
+            is_open = rights.view_channel and (rights.connect or not isinstance(channel, discord.VoiceChannel))
+            return is_open or channel.overwrites == here.overwrites
+        voice = isinstance(here, discord.VoiceChannel)
+        return {f"discord:{c.id}": f"{'text' if voice else 'voice'} channel {c.name}"
+                for c in (guild.text_channels if voice else guild.voice_channels) if known_here(c)}
+
     def stage(self, chat_id: Any) -> Any:
         guild = self.guild_of(chat_id)
         call = self.voice.call(guild.id) if guild else None
@@ -270,6 +291,19 @@ class DiscordClient(ChatClient):
 
     async def set_comes_by_herself(self, guild_id: int, enabled: bool) -> None:
         await self._servers.update_one({"_id": guild_id}, {"$set": {"comes_by_herself": enabled}}, upsert=True)
+
+    async def remember_call(self, guild_id: int, channel: str, ended: str = "", song: Optional[str] = None) -> None:
+        """Mia has entered a voice channel or, with a reason, left it."""
+        try:
+            await self._servers.update_one({"_id": guild_id}, {"$set": {"call": {
+                "channel": channel, "left_at": datetime.utcnow() if ended else None, "why": ended, "song": song}}}, upsert=True)
+        except Exception as e:
+            logger.error(f"Could not remember a voice call: {e!r}")
+
+    async def last_call(self, guild_id: int) -> dict:
+        """The last voice call that is over, if it was today."""
+        call = (await self._servers.find_one({"_id": guild_id}) or {}).get("call") or {}
+        return call if call.get("left_at") and datetime.utcnow() - call["left_at"] < timedelta(days=1) else {}
 
     async def on_voice_state(self, member: discord.Member, before: Any, after: Any) -> None:
         if member.bot or not after.channel or after.channel == before.channel or self.voice.call(member.guild.id):

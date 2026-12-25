@@ -151,13 +151,17 @@ def song(tmp_path, name, seconds=0.4):
 def test_music(tmp_path):
     speaker = Speaker()
     m = mouth.Mouth(speaker)
-    assert m.add(song(tmp_path, "one", 4)) == 0 and m.add(song(tmp_path, "two")) == 1
+    assert m.add(song(tmp_path, "one", 6)) == 0 and m.add(song(tmp_path, "two")) == 1
     loud = max(f.max() for f in speaker.frames(40)[-10:])
     assert 7000 < loud < 8500 and m.status()["playing"] == "x - one" and m.status()["next"] == ["x - two"]
     encoder = Encoder(**{"bitrate": 128, "bandwidth": "full", "signal_type": "auto", **speaker.codec})
     assert all(encoder.encode(f.tobytes(), 960)[0] >> 3 >= 16 for f in speaker.frames(20))  # the music mode of Opus
     m.play(bytes(24000))  # half a second of speech, silent here to measure the music
     assert max(f.max() for f in speaker.frames(24)[-5:]) < loud * 0.4
+    speaker.frames(10)
+    m.listening = True
+    assert speaker.frames(20)[-1].max() < loud * 0.4
+    m.listening = False
     m.pause()
     assert speaker.frames(100)[-1].max() == 0 and not speaker.is_playing() and not m.has_music
     m.resume()
@@ -218,7 +222,7 @@ def test_call_passes_sound_and_ends(monkeypatch):
         task = asyncio.create_task(call.run(""))
         e._sound[1] += bytes(640 * 2 * 2)
         await asyncio.sleep(0.6)
-        assert call.chat.log[:3] == [["Оля"], ["Оля"], "quiet"] and call.chat.log[-1] == "silence" and call.people()[0].id == "discord:1"
+        assert call.chat.log[:4] == ["quiet", ["Оля"], ["Оля"], "quiet"] and call.chat.log[-1] == "silence" and call.people()[0].id == "discord:1"
         assert not task.done()
         channel.members = [NS(id=99, bot=True)]
         await asyncio.wait_for(task, 2)
@@ -452,4 +456,108 @@ def test_stops_while_connected(monkeypatch):
         assert not client._connection.done()  # the last answers can still be sent
         await asyncio.wait_for(client.close(), 1)
         assert client._connection.done()
+    with_mia(scenario)
+
+
+@needs_mongo
+def test_knows_why_she_left(monkeypatch):
+    class Call:
+        def __init__(self, mia, client, channel, connection):
+            self.channel, self.connection, self.ended, self.song, self.chat = channel, connection, "", None, None
+
+        async def run(self, occasion):
+            try:
+                await asyncio.sleep(0.05 if self.channel.name == "Тихий" else 60)
+                self.ended = "you were alone there for a minute"
+            finally:
+                self.song = "x - Du Hast"
+
+    async def connect(self, **_):
+        return NS(channel=self)
+    monkeypatch.setattr(voice, "Call", Call)
+
+    async def scenario(mia, _):
+        mia.live = object()
+
+        def start():
+            client = app.DiscordClient(NS(discord_token="x", owner_chat=""), mia, None)
+            client.bot._connection.user = NS(id=99, display_name="Mia")
+            client.guild_of = lambda chat: NS(id=3)
+            client.nearby = lambda chat: {}
+            return client
+
+        async def knows(client):
+            ctx = mia.context(await mia.open_chat("discord:5", True, "С"), client)
+            return await client.connectors[0].prompt(ctx)
+
+        def channel(name):
+            c = voice_channel(len(name), name)
+            type(c).guild, type(c).connect = NS(id=3, me="me", name="С"), connect
+            return c
+        client = start()
+        assert "left it" not in await knows(client)
+        assert await client.voice.join(channel("Тихий")) == "" and "'Тихий' now" in await knows(client)
+        await asyncio.sleep(0.2)
+        text = await knows(client)
+        assert "'Тихий'" in text and "alone there" in text and "Du Hast" in text and "0 minutes ago" in text
+        await client.voice.join(channel("Общий"))
+        assert "left it" not in await knows(client)
+        await client.stop()  # an ordinary restart
+        assert "restarted" in await knows(start())
+        await client.voice.join(channel("Общий"))
+        crashed = start()  # nothing was written down at the end
+        await crashed.on_ready()
+        assert "restarted" in await knows(crashed)
+        await client.voice.close()
+    with_mia(scenario)
+
+
+@needs_mongo
+def test_voice_and_text_channels_share_the_memory():
+    from connectors.history import History
+    from connectors.memory import Memory
+    from core.tools import run_tool
+
+    def channel(kind, number, name, closed_for=None):
+        rights = NS(view_channel=closed_for is None, connect=True)
+        fake = type("Fake", (kind,), {"permissions_for": lambda self, who: rights, "overwrites": {"role": closed_for} if closed_for else {}, "guild": None})
+        c = object.__new__(fake)
+        c.id, c.name = number, name
+        return c
+    talk, chat, staff_talk, staff_chat = (channel(discord.VoiceChannel, 1, "Общий"), channel(discord.TextChannel, 2, "чат"),
+                                          channel(discord.VoiceChannel, 3, "Админы", "staff"), channel(discord.TextChannel, 4, "админы", "staff"))
+    guild = NS(id=9, default_role="all", voice_channels=[talk, staff_talk], text_channels=[chat, staff_chat])
+    for c in (talk, chat, staff_talk, staff_chat):
+        type(c).guild = guild
+
+    async def scenario(mia, _):
+        client = app.DiscordClient(NS(discord_token="x", owner_chat=""), mia, None)
+        client.bot.get_channel = {c.id: c for c in (talk, chat, staff_talk, staff_chat)}.get
+        assert set(client.nearby("discord:2")) == {"discord:1"} and set(client.nearby("discord:1")) == {"discord:2"}
+        assert set(client.nearby("discord:4")) == {"discord:1", "discord:3"} and set(client.nearby("discord:3")) == {"discord:2", "discord:4"}
+        assert client.nearby(7) == {}
+        olya, connectors = Person("discord:7", "Оля"), [client.connectors[0], Memory(mia.gatekeeper), History()]
+
+        async def ctx(number):
+            return mia.context(await mia.open_chat(f"discord:{number}", True, "С", olya), client, sender=olya, chat_title="С")
+
+        async def call(number, name, **args):
+            tools = {t.name: t for c in connectors for t in await c.tools()}
+            return (await run_tool(tools, await ctx(number), name, args)).response
+
+        async def prompt(number):
+            context = await ctx(number)
+            return "\n".join([await c.prompt(context) for c in connectors])
+        await (await ctx(1)).chat.add_message("user", "[Оля]: 🎙 завтра едем на рыбалку", 1)
+        await (await ctx(3)).chat.add_message("user", "[Оля]: 🎙 секретный план", 2)
+        await call(1, "save_user_fact", user_id="discord:7", fact="любит карпов")
+        await call(1, "save_memory", topic="Рыбалка", content="выезд в шесть")
+        text = await prompt(2)
+        missing = [w for w in ("рыбалку", "voice channel Общий", "любит карпов", "выезд в шесть") if w not in text]
+        assert not missing, missing
+        assert all(w in text for w in ("рыбалку", "voice channel Общий", "любит карпов", "выезд в шесть")) and "секретный" not in text
+        assert "рыбалку" in (await call(2, "search_history", query="рыбалку"))["matches"][0]
+        assert "No matches" in (await call(2, "search_history", query="секретный"))["matches"][0]
+        assert "секретный" in await prompt(4)
+        await client.close()
     with_mia(scenario)

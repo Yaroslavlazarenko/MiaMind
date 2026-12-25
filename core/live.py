@@ -44,8 +44,12 @@ class LiveSession(ABC):
     async def hear(self, pcm: bytes) -> None: ...
 
     @abstractmethod
-    async def pause(self) -> None:
-        """Nobody is speaking and no more sound comes for now."""
+    async def begin(self) -> None:
+        """Somebody starts to speak. Sound only comes between `begin` and `end`."""
+
+    @abstractmethod
+    async def end(self) -> None:
+        """Nobody is speaking any more: now the model may answer."""
 
     @abstractmethod
     async def tell(self, text: str) -> None:

@@ -39,7 +39,7 @@ class TranscriptionService:
                 async with session.post(self.api_url, headers=headers, data=data) as response:
                     if response.status != 200:
                         error_text = await response.text()
-                        logger.error(f"Groq API error (status {response.status}): {error_text}")
+                        logger.critical(f"Groq API error (status {response.status}): {error_text}")
                         return None
                     
                     result = await response.json()

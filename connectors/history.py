@@ -9,11 +9,18 @@ from core.tools import Connector, Context, ToolResult, tool
 logger = logging.getLogger(__name__)
 
 
-def _line(message: dict, chat_id: object = None) -> str:
+def _line(message: dict, ctx: Context) -> str:
     when = clock.stamp(message.get("date")) or "Unknown"
-    # From another account of the same person: its message ids mean nothing here
-    mark = f"[MsgID: {message.get('message_id', '?')}]" if message.get("chat_id") == chat_id else "[other private chat with this person]"
+    chat_id = message.get("chat_id")
+    if chat_id == ctx.chat.id:
+        mark = f"[MsgID: {message.get('message_id', '?')}]"
+    else:  # the message ids of other chats mean nothing here
+        mark = f"[{ctx.nearby.get(chat_id) or 'other private chat with this person'}]"
     return f"{mark} [{when}] {message.get('role', 'unknown').upper()}: {message.get('text', '')}"
+
+
+async def _chats(ctx: Context) -> dict:
+    return {"$in": [*await ctx.db.accounts_of(ctx.chat.id), *ctx.nearby]}
 
 
 class History(Connector):
@@ -29,9 +36,9 @@ class History(Connector):
         """
         score = {"$meta": "textScore"}
         found = await ctx.db.messages.find(
-            {"chat_id": {"$in": await ctx.db.accounts_of(ctx.chat.id)}, "$text": {"$search": query}}, {"score": score}
+            {"chat_id": await _chats(ctx), "$text": {"$search": query}}, {"score": score}
         ).sort([("score", score)]).to_list(max(1, min(limit, 100)))
-        return {"matches": [_line(m, ctx.chat.id) for m in found] or ["No matches found."]}
+        return {"matches": [_line(m, ctx) for m in found] or ["No matches found."]}
 
     @tool(read_only=True)
     async def get_history_by_date(self, ctx: Context, date: str = "", from_start: bool = False,
@@ -44,7 +51,7 @@ class History(Connector):
             days_ago: Number of days ago (0 for today, 1 for yesterday, etc.). Used if date is not specified.
             limit: The maximum number of messages to return (default 20, max 100).
         """
-        query: dict = {"chat_id": {"$in": await ctx.db.accounts_of(ctx.chat.id)}}
+        query: dict = {"chat_id": await _chats(ctx)}
         if not from_start:
             day = clock.now() - timedelta(days=days_ago or 0)
             if date.strip():
@@ -58,7 +65,7 @@ class History(Connector):
         found = await ctx.db.messages.find(query).sort("date", 1 if from_start else -1).to_list(max(1, min(limit, 100)))
         if not from_start:
             found.reverse()
-        return {"history": [_line(m, ctx.chat.id) for m in found] or ["No history found for this date."]}
+        return {"history": [_line(m, ctx) for m in found] or ["No history found for this date."]}
 
     @tool(in_voice=False)
     async def ignore_message(self, ctx: Context, reason: str) -> ToolResult:

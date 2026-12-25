@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional, Protocol
 from core import clock, history
 from core.agent import DEFAULT_CHARACTER
 from core.client import Answer, ChatClient
-from core.live import Heard, Interrupted, LiveModel, LiveSession, Said, Sound, TurnEnd
+from core.live import RATE_IN, Heard, Interrupted, LiveModel, LiveSession, Said, Sound, TurnEnd
 from core.llm import ToolCall
 from core.prompt import system_prompt
 from core.tools import run_tool
@@ -17,6 +17,7 @@ from core.tools import run_tool
 logger = logging.getLogger(__name__)
 
 TOOL_PATIENCE_SECONDS = 8  # then Mia goes on talking and gets the result later
+INTERRUPT_BYTES = int(0.3 * RATE_IN) * 2
 MAX_FAILURES = 5
 RECENT_LINES = 30
 
@@ -26,6 +27,7 @@ You hear people and they hear you. This is a live conversation, not a chat:
 - Speak the language that people speak with you, without an accent.
 - When there are several people, do not answer everything. Speak when you are addressed, asked, or have something really good to add. When they talk with each other, stay silent.
 - If somebody interrupts you, stop and listen.
+- What you hear is not perfect. The first syllable of a phrase is often lost, above all while music plays, and then words turn into other words that sound alike: 'олку' may be 'иголку', 'рачно' may be 'мрачно'. If a phrase does not fit the situation, do not take up the strange topic. Think which request that sounds similar would fit. While music is playing, a short phrase out of nowhere is nearly always about the music: another song or genre, stop, next, louder. If you are fairly sure, do it; otherwise ask in a few words.
 - You hear all people as one stream of sound and may mix up who is speaking. If it matters, ask.
 - Links, pictures and long texts go to the text chat of this channel: use the tools for that and say aloud that you have sent it.
 - Never say that you have looked something up, sent or saved it unless you have called the tool for it in this conversation. Weather, news, prices and the like: look them up first, or say honestly that you do not know.
@@ -49,6 +51,7 @@ class VoiceChat:
         self._player, self._people = player, people
         self._sound: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._session: Optional[LiveSession] = None
+        self._spoken = 0  # bytes of speech since the last silence
         self._tools: dict = {}
         self._calls: set = set()
         self._speakers: list = []   # who has spoken since the last answer
@@ -65,13 +68,19 @@ class VoiceChat:
         self.last_sound = time.monotonic()
         self._speakers += [s for s in speakers if s not in self._speakers]
         self._put(pcm)
+        before, self._spoken = self._spoken, self._spoken + len(pcm)
+        if before < INTERRUPT_BYTES <= self._spoken:  # somebody really speaks, it is not a cough: Mia falls silent
+            self._player.clear()
+            if self._said:
+                self._end_turn()
 
     def quiet(self, pcm: bytes) -> None:
-        """Silence right after speech."""
+        """Silence right before or after speech."""
         self._put(pcm)
 
     def silence(self) -> None:
         """Everybody has stopped speaking."""
+        self._spoken = 0
         self._put(None)
 
     def _put(self, item: Optional[bytes]) -> None:
@@ -152,9 +161,14 @@ class VoiceChat:
         return "\n\n".join(p for p in parts if p)
 
     async def _send_sound(self) -> None:
+        speaking = False
         while True:
             pcm = await self._sound.get()
-            await (self._session.pause() if pcm is None else self._session.hear(pcm))
+            if speaking != (pcm is not None):
+                speaking = not speaking
+                await (self._session.begin() if speaking else self._session.end())
+            if pcm is not None:
+                await self._session.hear(pcm)
 
     async def _receive(self) -> None:
         async for event in self._session.events():

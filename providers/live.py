@@ -30,6 +30,8 @@ class GeminiLive(LiveModel):
                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self._voice}}}},
             "systemInstruction": {"parts": [{"text": system}]},
             "inputAudioTranscription": {}, "outputAudioTranscription": {},
+            # We say ourselves when speech begins and ends: the model's own detection cuts off the beginnings of phrases
+            "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
             "contextWindowCompression": {"slidingWindow": {}},
         }
         if tools:
@@ -57,8 +59,11 @@ class GeminiSession(LiveSession):
     async def hear(self, pcm: bytes) -> None:
         await self._send({"realtimeInput": {"audio": {"data": base64.b64encode(pcm).decode(), "mimeType": f"audio/pcm;rate={RATE_IN}"}}})
 
-    async def pause(self) -> None:
-        await self._send({"realtimeInput": {"audioStreamEnd": True}})
+    async def begin(self) -> None:
+        await self._send({"realtimeInput": {"activityStart": {}}})
+
+    async def end(self) -> None:
+        await self._send({"realtimeInput": {"activityEnd": {}}})
 
     async def tell(self, text: str) -> None:
         await self._send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": True}})

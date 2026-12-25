@@ -1,4 +1,8 @@
-"""Tells the owner about errors: collects them from the log and sends them in one message, without repeating itself."""
+"""Tells the owner when Mia cannot do her work: collects such errors from the log and sends them in one message,
+without repeating itself.
+
+Only `logger.critical` gets here: no answers, a key or limit, the database, a client. A tool that fails once is
+`logger.error`: Mia sees that herself and finds another way."""
 import asyncio
 import hashlib
 import logging
@@ -19,7 +23,7 @@ SECRET = re.compile(r"(?i)(bearer\s+|key[=:]\s*|token[=:]\s*|/bot)[^\s&/'\"]+")
 class Alerts(logging.Handler):
     def __init__(self, db: Any, send: Callable[[str], Awaitable], secrets: str = ""):
         """`secrets`: any text with keys in it; its long words never appear in a message."""
-        super().__init__(logging.ERROR)
+        super().__init__(logging.CRITICAL)
         self._state, self._send = db.db["status"], send
         self._secrets = sorted(set(re.findall(r"[\w.:-]{16,}", secrets)), key=len, reverse=True)
         self._waiting: dict = {}  # what it is about -> [text, how many times]

@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime
 from motor.motor_asyncio import AsyncIOMotorClient
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -310,7 +310,7 @@ class DatabaseManager:
             logger.info("Successfully connected to MongoDB.")
             await self._setup_indexes()
         except Exception as e:
-            logger.error(f"Failed to connect to MongoDB: {e}")
+            logger.critical(f"Failed to connect to MongoDB: {e}")
             raise
 
     async def close(self):
@@ -450,6 +450,7 @@ class DatabaseManager:
     async def save_user_fact(self, telegram_id: int, fact: str, source: str, chat_id: int, is_global: bool = False, category: str = "other", confidence: float = 1.0, expires_at: Optional[str] = None):
         """Save a persistent fact about a user. Scoped by chat_id to prevent leaking private info to groups.
         If expires_at (ISO date string YYYY-MM-DD) is specified, the fact is temporary and expires after that date."""
+        await self.get_or_create_user(telegram_id)  # who has only spoken in a voice channel is not known yet
         await self.users.update_one(
             {"telegram_id": telegram_id},
             {"$push": {
@@ -468,13 +469,13 @@ class DatabaseManager:
             }}
         )
 
-    async def get_user_facts(self, telegram_id: int, current_chat_id: int) -> List[Dict[str, Any]]:
-        """Retrieve facts about a user that are either global or explicitly scoped to the current chat.
+    async def get_user_facts(self, telegram_id: int, current_chat_id: int, also: Iterable = ()) -> List[Dict[str, Any]]:
+        """Retrieve facts about a user that are either global or explicitly scoped to the current chat or the chats in `also`.
         Filters out superseded facts and expired temporary facts, sorting by last_confirmed descending."""
         accounts = await self._accounts_here(telegram_id, current_chat_id)
         users = await self.users.find({"telegram_id": {"$in": accounts}}, {"facts": 1}).to_list(None)
         all_facts = [f for user in users for f in user.get("facts", [])]
-        here = {current_chat_id, *accounts} if current_chat_id in accounts else {current_chat_id}
+        here = {current_chat_id, *also, *(accounts if current_chat_id in accounts else ())}
         now_utc = datetime.utcnow()
         today_str = now_utc.strftime("%Y-%m-%d")
         filtered = []
@@ -665,12 +666,12 @@ class DatabaseManager:
 
     # --- Auto Memory (Mia's personal notes per chat) ---
 
-    async def save_auto_memory(self, chat_id: int, user_id: int, topic: str, content: str, max_entries: int = 30):
+    async def save_auto_memory(self, chat_id: int, user_id: int, topic: str, content: str, max_entries: int = 30, also: Iterable = ()):
         """Save or update a personal memory note. Upserts by (chat_id, topic).
         If max_entries is exceeded, removes the least recently used entry."""
         now = datetime.utcnow()
-        # A note about the same thing may have been made in another private chat of the person
-        existing = await self.auto_memory.find_one({"chat_id": {"$in": await self.accounts_of(chat_id)}, "topic": topic}, {"chat_id": 1})
+        # A note about the same thing may have been made in another private chat of the person, or in a chat nearby
+        existing = await self.auto_memory.find_one({"chat_id": {"$in": [*await self.accounts_of(chat_id), *also]}, "topic": topic}, {"chat_id": 1})
         if existing:
             chat_id = existing["chat_id"]
         result = await self.auto_memory.update_one(
@@ -706,11 +707,11 @@ class DatabaseManager:
         action = "updated" if result.matched_count > 0 else "created"
         logger.info(f"Auto memory: {action} '{topic}' for chat {chat_id}")
 
-    async def recall_auto_memory(self, chat_id: int, topic: str) -> Optional[Dict[str, Any]]:
+    async def recall_auto_memory(self, chat_id: int, topic: str, also: Iterable = ()) -> Optional[Dict[str, Any]]:
         """Recall a memory by topic (case-insensitive partial match).
         Increments access_count and updates updated_at on access."""
         import re
-        chats = {"$in": await self.accounts_of(chat_id)}
+        chats = {"$in": [*await self.accounts_of(chat_id), *also]}
         # Try exact match first, then partial
         entry = await self.auto_memory.find_one({"chat_id": chats, "topic": topic})
         if not entry:
@@ -733,10 +734,10 @@ class DatabaseManager:
             return entry
         return None
 
-    async def get_auto_memory_topics(self, chat_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+    async def get_auto_memory_topics(self, chat_id: int, limit: int = 20, also: Iterable = ()) -> List[Dict[str, Any]]:
         """Return topic labels and concise content previews for injection into the system prompt."""
         entries = await self.auto_memory.find(
-            {"chat_id": {"$in": await self.accounts_of(chat_id)}},
+            {"chat_id": {"$in": [*await self.accounts_of(chat_id), *also]}},
             {"topic": 1, "content": 1, "updated_at": 1, "_id": 0}
         ).sort("updated_at", -1).limit(limit).to_list(None)
         

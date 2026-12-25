@@ -27,7 +27,7 @@ class Inbox:
                 "$set": {"client": client, "chat_id": chat_id, "is_group": is_group, "title": title, "message": asdict(message)},
                 "$setOnInsert": {"at": datetime.utcnow(), "restarts": 0}}, upsert=True)
         except Exception as e:  # it can still be answered, only not after a restart
-            logger.error(f"Could not save message {message.message_id} of chat {chat_id}: {e}")
+            logger.critical(f"Could not save message {message.message_id} of chat {chat_id}: {e}")
 
     async def done(self, chat_id: Any, messages: list) -> None:
         try:
@@ -40,7 +40,7 @@ class Inbox:
         found = []
         async for doc in self._saved.find({"client": {"$in": clients}}).sort([("at", 1), ("_id", 1)]):
             if doc["restarts"] >= MAX_RESTARTS:
-                logger.error(f"Giving up on message {doc['_id']}: Mia stopped {MAX_RESTARTS} times without answering it")
+                logger.critical(f"Giving up on message {doc['_id']}: Mia stopped {MAX_RESTARTS} times without answering it")
                 await self._saved.delete_one({"_id": doc["_id"]})
                 continue
             await self._saved.update_one({"_id": doc["_id"]}, {"$inc": {"restarts": 1}})

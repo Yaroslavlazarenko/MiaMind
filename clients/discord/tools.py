@@ -1,15 +1,18 @@
 """What Mia can do with Discord: from any chat, and in Discord itself."""
 import logging
 import re
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import discord
 
+from core import clock
 from core.tools import ClientAction, Connector, Context, ToolResult, tool
 
 logger = logging.getLogger(__name__)
 
 INVITE = re.compile(r"(?:discord(?:app)?\.com/invite|discord\.gg)/([\w-]+)", re.I)
+NEARBY_MESSAGES = 24
 CHANNEL = re.compile(r"discord(?:app)?\.com/channels/(\d+)/(\d+)", re.I)
 
 
@@ -76,8 +79,26 @@ class DiscordTools(Connector):
             return ""
         call = self._client.voice.call(guild.id)
         now = f"You are in the voice channel '{call.connection.channel.name}' now." if call else "You are not in a voice channel now."
+        if last := await self._client.last_call(guild.id) if not call else None:
+            minutes = int((datetime.utcnow() - last["left_at"]).total_seconds() // 60)
+            now += (f" You were in '{last['channel']}' and left it {minutes} minutes ago, because {last['why']}."
+                    + (f" This song was playing: {last['song']}." if last.get("song") else "")
+                    + " If somebody asks or calls you back, you know this; do not blame them and do not invent another reason.")
         return (f"--- DISCORD ---\n{now} You can really enter voice channels and talk there: `join_voice`, `leave_voice`. "
-                "Never say that you have entered or left without calling the tool.")
+                "Never say that you have entered or left without calling the tool." + await self._elsewhere(ctx))
+
+    @staticmethod
+    async def _elsewhere(ctx: Context) -> str:
+        """What was said lately in the voice channels, for a text channel, and the other way round."""
+        names = ctx.nearby
+        found = await ctx.db.messages.find({
+            "chat_id": {"$in": list(names)}, "date": {"$gt": datetime.utcnow() - timedelta(days=2)}}).sort("date", -1).to_list(NEARBY_MESSAGES)
+        if not found:
+            return ""
+        lines = "\n".join(f"[{names[m['chat_id']]}] [{clock.stamp(m.get('date'))}] {'You' if m.get('role') == 'model' else 'Person'}: "
+                          f"{(m.get('text') or '')[:300]}" for m in reversed(found))
+        return ("\nYou are the same in the voice and text channels of this server and remember all of them. "
+                f"The last things that were said there (`search_history` finds older ones):\n{lines}")
 
     @tool(in_voice=False)
     async def join_voice(self, ctx: Context, channel_name: str = "") -> dict:

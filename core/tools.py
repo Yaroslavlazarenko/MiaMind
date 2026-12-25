@@ -94,6 +94,11 @@ class Context:
     # Descriptions of avatars and the like, prepared by the client
     profile: dict = field(default_factory=dict)
 
+    @property
+    def nearby(self) -> dict:
+        """Other chats whose history and memory belong here too, as {id: name}, such as the voice channel beside a text channel."""
+        return self.client.nearby(self.chat.id) if self.client else {}
+
 
 def parse_id(value: Any) -> Any:
     """Telegram ids are numbers; ids of other clients are text such as `discord:42`."""

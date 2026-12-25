@@ -137,6 +137,10 @@ class ChatClient(ABC):
     async def file(self, file_id: str) -> File:
         raise NotDelivered("This client has no files")
 
+    def nearby(self, chat_id: Any) -> dict:
+        """Other chats that everybody here may know about, as {chat id: name}: what was said there belongs to this chat too."""
+        return {}
+
     def stage(self, chat_id: Any) -> Optional[Stage]:
         """Where music for this chat can be heard now. Needs "aloud" in `can_deliver`."""
         return None

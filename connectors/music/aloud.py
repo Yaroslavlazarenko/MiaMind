@@ -25,15 +25,17 @@ class Jukebox(Connector):
         playing = f"Playing now: {now['playing']}." if now["playing"] else "No music is playing."
         return (f"--- MUSIC IN THE VOICE CHANNEL ---\n{playing} You can play any song aloud with `play_music` and control it with `control_music`. "
                 "`send_music` only sends a file to the text chat.\n"
+                "People want existing music: search and play it with `play_music`, also for a genre, a mood or folk songs. "
+                "`generate_music` makes a new song with a neural network, takes minutes and often fails: only when they say expressly that you should generate or compose something.\n"
                 "Words change nothing, only the tools do: every time people ask for a song, name another one or correct you, call `play_music` in the same turn, "
                 "before you answer. If they correct or replace the song that is loading or playing ('no, Du Hast', 'I meant ...', 'another one'), use at_once=True.")
 
     @tool
     async def play_music(self, ctx: Context, query: str, track_id: Optional[str] = None, at_once: bool = False) -> dict:
         """Play a song aloud in the voice channel, for everybody there. Call it when somebody asks to put on music, a song or an artist. For several songs call it once for each. If something is playing already, the song waits in the queue.
-        Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name an artist, a mood or a genre, choose a well-known song yourself and say its title.
+        Finding and loading a song takes some seconds. No search is needed before: a title with the artist is enough. If they only name an artist, a mood or a genre, choose a well-known song yourself and say its title. This is the tool for every wish to hear something, never `generate_music`.
         Args:
-            query: Always the artist AND the title of one song, e.g. 'Rammstein Du Hast'. Never only an artist.
+            query: Always the artist AND the title of one song, e.g. 'Rammstein Du Hast'. Never only an artist. For things without an artist, such as folk songs, the words people would search for on YouTube.
             track_id: Optional. The exact ID from search_music, if they want a certain version.
             at_once: True: instead of the song that is loading or playing now, also when they correct you. False: after it.
         """

@@ -61,7 +61,7 @@ class Agent:
         try:
             return await self._answer(ctx, text, list(media), set(current_photos), background)
         except Exception as e:
-            logger.error(f"Could not answer in chat {ctx.chat.id}: {e}", exc_info=True)
+            logger.critical(f"Could not answer in chat {ctx.chat.id}: {e}", exc_info=True)
             return Answer(ERROR_TEXT, failed=True)
 
     async def _answer(self, ctx: Context, text: str, media: list, current_photos: set, background: bool) -> Answer:

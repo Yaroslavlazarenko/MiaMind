@@ -11,13 +11,16 @@ from core.voice_chat import VoiceChat
 
 class FakeSession(LiveSession):
     def __init__(self):
-        self.heard, self.told, self.results, self.coming, self.pauses, self.closed = b"", [], [], asyncio.Queue(), 0, False
+        self.heard, self.told, self.results, self.coming, self.marks, self.closed = b"", [], [], asyncio.Queue(), [], False
 
     async def hear(self, pcm):
         self.heard += pcm
 
-    async def pause(self):
-        self.pauses += 1
+    async def begin(self):
+        self.marks.append("begin")
+
+    async def end(self):
+        self.marks.append("end")
 
     async def tell(self, text):
         self.told.append(text)
@@ -89,15 +92,24 @@ def test_conversation(monkeypatch):
         assert "Тебя позвала Оля" in first.told[0] and model.tools == ["draw", "think"]
         assert "VOICE CHANNEL" in model.systems[0] and "Оля (ID fake:1), Ян (ID fake:2)" in model.systems[0]
 
-        talk.hear(b"ab", ["Оля"])
+        talk.silence()  # nobody has spoken yet
+        talk.hear(b"a", ["Оля"])
+        talk.quiet(b"b")
         talk.silence()
         for event in (Heard("Мия, "), Heard("привет"), Sound(b"12"), Said("Привет, "), Said("Оля"), TurnEnd(),
                       Sound(b"3"), Said("А ещё"), Interrupted(), ToolCall("draw", {"what": "кот"}, "a"), ToolCall("think", {}, "b")):
             first.coming.put_nowait(event)
         await asyncio.sleep(0.2)
-        assert first.heard == b"ab" and first.pauses == 1 and player.sound == b"123" and player.cleared == 1
+        assert first.heard == b"ab" and first.marks == ["begin", "end"] and player.sound == b"123" and player.cleared == 1
         assert first.results[0] == ("draw", {"result": "ok"}) and "Still working" in str(first.results[1])
         assert [i.prompt for i in client.outbox] == ["кот"]
+        cleared = player.cleared
+        talk.hear(bytes(6000), ["Ян"])
+        assert player.cleared == cleared
+        talk.hear(bytes(6000), ["Ян"])
+        talk.hear(bytes(6000), ["Ян"])
+        assert player.cleared == cleared + 1  # speaking for a while interrupts Mia, once
+        talk._speakers.clear()
         await asyncio.sleep(0.3)
         assert "42" in first.told[1]
 

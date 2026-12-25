@@ -116,11 +116,11 @@ class Mia:
                 chat = await self.open_chat(chat_id, is_group, title, items[-1].sender)
                 await asyncio.wait_for(self._handle(client, chat, title, items), MAX_ANSWER_SECONDS)
             except asyncio.TimeoutError:
-                logger.error(f"The answer in chat {chat_id} took too long and was given up")
+                logger.critical(f"The answer in chat {chat_id} took too long and was given up")
             except (NotAllowed, NotDelivered) as e:
                 logger.error(f"The answer did not reach chat {chat_id}: {e}")
             except Exception as e:
-                logger.error(f"Could not handle messages in chat {chat_id}: {e}", exc_info=True)
+                logger.critical(f"Could not handle messages in chat {chat_id}: {e}", exc_info=True)
             # Not reached when Mia is stopped: then the messages stay in the inbox
             await self.inbox.done(chat_id, items)
             self._taken.difference_update(Inbox.key(chat_id, i.message_id) for i in items)

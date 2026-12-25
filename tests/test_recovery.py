@@ -116,11 +116,11 @@ def test_owner_hears_about_errors_once():
         log.addHandler(alerts)
         try:
             for i in range(3):
-                log.error(f"Server {i} failed with abcdefghij0123456789\nand a second line")
-            log.warning("not important")
-            log.error("GET /bot123:AAA/getMe?key=qwerty&a=1 Bearer zzz")
+                log.critical(f"Server {i} failed with abcdefghij0123456789\nand a second line")
+            log.error("not important: a tool failed once")
+            log.critical("GET /bot123:AAA/getMe?key=qwerty&a=1 Bearer zzz")
             await alerts.flush()
-            log.error("Server 7 failed with abcdefghij0123456789")
+            log.critical("Server 7 failed with abcdefghij0123456789")
             await alerts.flush()
         finally:
             log.removeHandler(alerts)
