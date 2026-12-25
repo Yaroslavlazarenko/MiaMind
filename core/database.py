@@ -403,11 +403,12 @@ class DatabaseManager:
         else:
             # Dynamically update user metadata if changed
             updates = {}
-            if user.get("username") != username:
+            # Only what is known: background jobs ask for a user by id alone
+            if username is not None and user.get("username") != username:
                 updates["username"] = username
-            if user.get("first_name") != first_name:
+            if first_name is not None and user.get("first_name") != first_name:
                 updates["first_name"] = first_name
-            if user.get("last_name") != last_name:
+            if last_name is not None and user.get("last_name") != last_name:
                 updates["last_name"] = last_name
             
             if updates:
@@ -840,7 +841,7 @@ class DatabaseManager:
         local_run_str = next_run_at.astimezone(ODESSA_TZ).strftime("%Y-%m-%d %H:%M")
 
         return {
-            "result": f"Задача успешно создана и добавлена в расписание!",
+            "result": "Задача успешно создана и добавлена в расписание!",
             "task_id": task_id,
             "task_description": task_description,
             "next_run_at": f"{local_run_str} (время Одессы)",
@@ -914,14 +915,40 @@ class DatabaseManager:
             "$set": {
                 "last_run_at": now,
                 "last_error": error
-            }
+            },
+            "$unset": {"retry_count": "", "scheduled_for": ""}
         }
         if is_recurring and next_run_at:
             update_doc["$set"]["next_run_at"] = next_run_at
         else:
             update_doc["$set"]["status"] = "completed"
 
-        await self.scheduled_tasks.update_one({"_id": task_id}, update_doc)
+        await self.scheduled_tasks.update_one({"_id": task_id, "status": "active"}, update_doc)
+
+    async def set_scheduled_task_failed(
+        self,
+        task_id: str,
+        error: str,
+        next_run_at: Optional[datetime],
+        scheduled_for: Optional[datetime] = None,
+        retry_count: int = 0
+    ):
+        """Plan another run after a failure, or end the task as `failed` when next_run_at is None.
+
+        scheduled_for keeps the regular time while next_run_at points at a retry.
+        """
+        fields: Dict[str, Any] = {"last_error": error}
+        update_doc: Dict[str, Any] = {"$set": fields}
+        if next_run_at:
+            fields["next_run_at"] = next_run_at
+        else:
+            fields["status"] = "failed"
+        if scheduled_for:
+            fields.update(scheduled_for=scheduled_for, retry_count=retry_count)
+        else:
+            update_doc["$unset"] = {"retry_count": "", "scheduled_for": ""}
+        # The filter matters: the user may have cancelled the task while it was running
+        await self.scheduled_tasks.update_one({"_id": task_id, "status": "active"}, update_doc)
 
     async def get_recent_messages(self, chat_id: int, limit: int = 10) -> List[Dict[str, Any]]:
         """Retrieve the most recent messages for a chat in chronological order."""
@@ -930,15 +957,9 @@ class DatabaseManager:
         docs.reverse()
         return docs
 
-    async def get_chat_context(self, chat_id: int) -> Optional[ChatContext]:
-        """Resolve a unified ChatContext instance for either a group or a private user."""
-        if chat_id < 0:
-            doc = await self.groups.find_one({"telegram_chat_id": chat_id})
-            if not doc:
-                doc = await self.get_or_create_group(chat_id, "Group")
-            return ChatContext(self, chat_id, True, doc)
-        else:
-            doc = await self.users.find_one({"telegram_id": chat_id})
-            if not doc:
-                doc = await self.get_or_create_user(chat_id)
-            return ChatContext(self, chat_id, False, doc)
+    async def get_chat_context(self, chat_id: Any) -> ChatContext:
+        """A chat by its id. Telegram groups have negative numbers, groups of other clients are known by their document."""
+        group = await self.groups.find_one({"telegram_chat_id": chat_id})
+        if group or (isinstance(chat_id, int) and chat_id < 0):
+            return ChatContext(self, chat_id, True, group or await self.get_or_create_group(chat_id, "Group"))
+        return ChatContext(self, chat_id, False, await self.get_or_create_user(chat_id))

@@ -1,13 +1,15 @@
-aiogram>=3.0.0
-motor
-pytz
-google-genai
-pydantic-settings
-ffmpeg-python==0.2.0
-pillow>=11.1.0
-fastmcp
-elevenlabs
-edge-tts>=7.4.2
-websockets>=12
+aiogram==3.34.0
+motor==3.7.1
+google-genai==3.11.1
+openai==3.76.1
+anthropic==2.25.0
+aiohttp
+httpx
+pydantic-settings==2.16.4
+pillow==13.0.0
+fastmcp==4.2.10
+edge-tts==7.4.2
+websockets==17.4
 numpy>=2.0
-yt-dlp
+# YouTube changes often: this one stays free to update
+yt-dlp>=2026.12.12

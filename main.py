@@ -1,164 +1,92 @@
+"""Puts Mia together: database, model, connectors, core and clients.
+
+  python main.py               the clients from CLIENTS (Telegram by default), with tasks and Mia's own initiative
+  python -m clients.console    a chat in the terminal
+"""
 import asyncio
 import logging
 import signal
-from aiohttp import web
-from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.fsm.storage.memory import MemoryStorage
+import sys
+from typing import Optional
 
+import clients
+import connectors
+import providers
 from core.config import Config
-from bot.handlers import router as main_router
-from bot.middlewares import DatabaseMiddleware, DeduplicationMiddleware
 from core.database import DatabaseManager
+from core.gatekeeper import Gatekeeper
+from core.heartbeat import heartbeat_loop
+from core.llm import LIGHT, MAIN, LLM
 from core.logger import setup_logging
-from bot.web_admin import setup_admin_app
+from core.mia import Mia
+from core.proactive import Proactive
+from core.scheduler import Scheduler
+from core.tools import Toolbox
+from core.world_memory import WorldMemory
+from providers.transcription import TranscriptionService
 
-# Global objects
-dp = None
-bot = None
-db_manager = None
-runner = None
-scheduler = None
+logger = logging.getLogger(__name__)
 
-async def shutdown():
-    """Graceful shutdown"""
-    logger = logging.getLogger(__name__)
-    logger.info("Starting shutdown...")
 
+async def run(client_names: Optional[list] = None, background: bool = True) -> int:
+    setup_logging(quiet=not background)
+    config = Config()
+    names = client_names or [n.strip() for n in config.clients.split(",") if n.strip()]
+    db = DatabaseManager(uri=config.mongo_uri, db_name=config.mongo_db_name)
+    await db.connect()
+
+    llm = LLM(config, db.get_system_settings, providers.create)
+    toolbox = Toolbox([])
+    gatekeeper = Gatekeeper(llm, toolbox)
+    world_memory = WorldMemory(db, gatekeeper)
+    transcription = TranscriptionService(config)
+    toolbox.connectors = connectors.create(connectors.Services(config, db, llm, transcription, world_memory, gatekeeper))
+    mia = Mia(db, llm, toolbox, gatekeeper)
+    for name in names:
+        mia.add_client(clients.create(name, config, mia, transcription))
+
+    for role in (MAIN, LIGHT):  # say so at once if a key is missing, not with the first message
+        try:
+            await llm.sees("image/jpeg", role)
+        except ValueError as e:
+            logger.error(f"The {role} model cannot be used: {e}")
+
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+
+    scheduler = Scheduler(mia, Proactive(mia, world_memory)) if background else None
+    # The container's health check watches the heartbeat
+    heartbeat = asyncio.create_task(heartbeat_loop()) if background else None
+    running = [asyncio.create_task(c.run(), name=c.name) for c in mia.clients.values()]
+    stopping = asyncio.create_task(stop.wait())
+    failed = False
     try:
         if scheduler:
-            logger.info("Stopping proactive scheduler...")
+            await scheduler.start()
+        # A client that ends on its own ends the program, so that Docker can start it again
+        await asyncio.wait([*running, stopping], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        logger.info("Stopping")
+        stopping.cancel()
+        if heartbeat:
+            heartbeat.cancel()
+        if scheduler:
             await scheduler.stop()
-
-        if runner:
-            logger.info("Stopping web admin server...")
-            await runner.cleanup()
-            
-        if dp:
-            logger.info("Stopping dispatcher...")
+        for client in mia.clients.values():
+            await client.stop()
+        for task in running:
             try:
-                await dp.stop_polling()
-            except RuntimeError as e:
-                if "Polling is not started" in str(e):
-                    logger.info("Polling was not started, skipping stop_polling")
-                else:
-                    raise
-        
-        if bot:
-            logger.info("Closing bot session...")
-            await bot.session.close()
-        
-        if db_manager:
-            logger.info("Closing database connections...")
-            await db_manager.close()
-            
-    except Exception as e:
-        logger.error(f"Error during shutdown: {e}", exc_info=True)
-    finally:
-        logger.info("Shutdown complete")
+                await asyncio.wait_for(task, timeout=5)
+            except Exception as e:
+                logger.error(f"Client {task.get_name()} ended with an error: {e!r}")
+                failed = True
+        await mia.close()
+        for client in mia.clients.values():
+            await client.close()
+        await db.close()
+    return 1 if failed else 0
 
-def signal_handler(signum, frame):
-    """Handle termination signals"""
-    logger = logging.getLogger(__name__)
-    sig_name = signal.Signals(signum).name
-    logger.info(f"Received signal {sig_name}")
-    
-    if asyncio.get_event_loop().is_running():
-        asyncio.create_task(shutdown())
-
-async def main():
-    global dp, bot, db_manager, runner, scheduler
-    
-    # Setup logging first
-    setup_logging()
-    logger = logging.getLogger(__name__)
-    logger.info("Starting bot...")
-    
-    try:
-        # Load configuration
-        config = Config()
-        
-        # Initialize MongoDB
-        db_manager = DatabaseManager(
-            uri=config.mongo_uri,
-            db_name=config.mongo_db_name
-        )
-        await db_manager.connect()
-        
-        # Initialize bot and dispatcher
-        bot = Bot(
-            token=config.bot_token,
-            default=DefaultBotProperties(parse_mode="HTML")
-        )
-        dp = Dispatcher(storage=MemoryStorage())
-        
-        # Register middlewares (Dedup MUST come first to drop duplicates before any processing)
-        dedup = DeduplicationMiddleware(ttl_seconds=120)
-        dp.message.middleware(dedup)
-        dp.edited_message.middleware(dedup)
-        dp.callback_query.middleware(dedup)
-        dp.message_reaction.middleware(dedup)
-
-        dp.message.middleware(DatabaseMiddleware(db_manager))
-        dp.edited_message.middleware(DatabaseMiddleware(db_manager))
-        dp.callback_query.middleware(DatabaseMiddleware(db_manager))
-        dp.message_reaction.middleware(DatabaseMiddleware(db_manager))
-        
-        # Include main router
-        dp.include_router(main_router)
-        
-        # Setup and start web admin panel
-        admin_app = setup_admin_app(db_manager, config, bot)
-        runner = web.AppRunner(admin_app)
-        await runner.setup()
-        site = web.TCPSite(runner, '0.0.0.0', config.admin_port)
-        await site.start()
-        logger.info(f"Admin Panel running on http://0.0.0.0:{config.admin_port}")
-            
-        # Trigger initial sticker sync
-        from services.sticker_service import StickerService
-        from core.key_manager import get_key_manager
-        settings = await db_manager.get_system_settings()
-        packs_raw = settings.get("sticker_set_names") or settings.get("sticker_set_name") or "Animals"
-        pack_names = [p.strip() for p in packs_raw.split(',') if p.strip()]
-        asyncio.create_task(StickerService.sync_sticker_packs(bot, db_manager, get_key_manager(), pack_names))
-
-        # Start proactive scheduler (research + messaging)
-        from services.world_memory_service import WorldMemoryService
-        from services.proactive_service import ProactiveService
-        from services.scheduler import ProactiveScheduler
-
-        world_memory = WorldMemoryService(db_manager)
-        proactive_service = ProactiveService(
-            db_manager=db_manager,
-            bot=bot,
-            world_memory_service=world_memory
-        )
-        scheduler = ProactiveScheduler(
-            db_manager=db_manager,
-            proactive_service=proactive_service,
-            bot=bot
-        )
-        await scheduler.start()
-
-        # Start polling
-        logger.info("Bot is polling...")
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-        
-    except Exception as e:
-        logger.critical(f"Fatal error: {e}", exc_info=True)
-        raise
-    finally:
-        await shutdown()
 
 if __name__ == "__main__":
-    # Register signal handlers
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, signal_handler)
-    
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logging.getLogger(__name__).info("Bot stopped by user")
-    except Exception as e:
-        logging.getLogger(__name__).critical(f"Unexpected error: {e}", exc_info=True)
+    sys.exit(asyncio.run(run()))

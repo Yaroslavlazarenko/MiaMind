@@ -1,0 +1,14 @@
+# Secrets and runtime data come from the environment and ./data, never from the image
+.env
+data/
+
+.git/
+.gitignore
+__pycache__/
+*.pyc
+README*.md
+docker-compose.yml
+Dockerfile
+tests/
+scripts/
+*.bak*

@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Switch to root for system package installation
 USER 0
-RUN dnf install -y postgresql-devel gcc python3-devel xz \
+RUN dnf install -y gcc python3-devel xz \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=1001:1001 . .
 
 # Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import http.client; c = http.client.HTTPConnection('localhost', 8081); c.request('GET', '/'); r = c.getresponse(); exit(0 if r.status in (200, 401) else 1)" || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD ["python", "-m", "core.heartbeat"]
 
 CMD ["python", "main.py"]

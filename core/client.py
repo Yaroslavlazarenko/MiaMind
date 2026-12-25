@@ -1,0 +1,106 @@
+"""What the core expects from a place where Mia talks to people: Telegram, a website, Discord, a terminal."""
+from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Optional
+
+from core.llm import Media
+from core.tools import Context, Person
+
+
+class NotAllowed(Exception):
+    """Mia may not write to this chat: she was blocked, removed or muted."""
+
+
+class NotDelivered(Exception):
+    """Nothing reached the chat."""
+
+
+@dataclass
+class Incoming:
+    """One message from a person."""
+    message_id: int
+    sender: Person
+    text: str            # for the model now
+    db_text: str         # for the history; may name a file instead of describing it
+    timestamp: str = ""
+    media: Optional[Media] = None
+    photo_id: Optional[str] = None  # the client's id of an attached picture
+    reply_text: str = ""            # the message this one answers
+
+
+@dataclass
+class Batch:
+    """Messages that arrived together and get one answer."""
+    items: list
+    text: str = ""
+    media: list = field(default_factory=list)
+
+
+@dataclass
+class Answer:
+    text: str = ""
+    outbox: list = field(default_factory=list)
+    failed: bool = False  # the model could not answer; the text is an apology
+
+
+@dataclass
+class Sent:
+    """A message that Mia has sent, for the history."""
+    message_id: int
+    text: str
+    timestamp: str
+    photo_id: Optional[str] = None
+
+
+@dataclass
+class File:
+    data: bytes
+    name: str = ""
+
+
+class ChatClient(ABC):
+    """Chats of one client. Its chat ids are text that starts with its name, such as `discord:42`;
+    only Telegram uses bare numbers, because its chats were here first."""
+    name: str
+    can_deliver: frozenset = frozenset()  # any of "voice", "image", "audio"
+    connectors: list = []                 # tools that only this client has
+    formatting: str = "Answer in plain text."
+
+    @abstractmethod
+    async def run(self) -> None:
+        """Receive messages until `stop` is called."""
+
+    async def stop(self) -> None:
+        """Take no more messages. Answers that are being written can still be sent."""
+
+    async def close(self) -> None:
+        """Release connections."""
+
+    @abstractmethod
+    def deliver(self, chat: Any, answer: Answer, reply_to: Optional[int] = None) -> AsyncIterator[Sent]:
+        """Send an answer and yield every message as soon as it is out.
+        Raises NotAllowed or NotDelivered if nothing could be sent."""
+
+    async def can_send(self, chat_id: Any) -> bool:
+        return True
+
+    @asynccontextmanager
+    async def typing(self, chat_id: Any):
+        """Show that Mia is writing."""
+        yield
+
+    async def profile(self, ctx: Context) -> dict:
+        """What Mia sees of the person and of herself: `avatar`, `own_avatar`."""
+        return {}
+
+    async def photo(self, photo_id: str, small: bool = False) -> Optional[bytes]:
+        """A picture from the chat as JPEG; `small` is enough to remember what was on it."""
+        return None
+
+    async def file(self, file_id: str) -> File:
+        raise NotDelivered("This client has no files")
+
+    async def avatar(self, owner_id: Any = None) -> Optional[bytes]:
+        """The picture of a person or a chat; without an id, Mia's own."""
+        return None

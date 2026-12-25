@@ -1,0 +1,91 @@
+"""Mia's tools. Each connector is a set of tools that belong together; the core only sees the list.
+
+To add one, write a module with a `Connector` (see `core/tools.py`) and add it to FACTORIES.
+CONNECTORS in `.env` limits the list; by default everything that is configured is on.
+"""
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Services:
+    """What connectors may use."""
+    config: Any
+    db: Any
+    llm: Any
+    transcription: Any
+    world_memory: Any
+    gatekeeper: Any
+
+
+def _memory(s):
+    from connectors.memory import Memory
+    return Memory(s.gatekeeper)
+
+
+def _research(s):
+    from connectors.research import Research
+    return Research(s.world_memory)
+
+
+def _tasks(s):
+    from connectors.tasks import Tasks
+    return Tasks()
+
+
+def _history(s):
+    from connectors.history import History
+    return History()
+
+
+def _media(s):
+    from connectors.media import MediaTools
+    return MediaTools()
+
+
+def _voice(s):
+    from connectors.voice import Voices
+    return Voices(s.config)
+
+
+def _images(s):
+    from connectors.images import Images
+    return Images(s.config)
+
+
+def _music(s):
+    from connectors.music import Music
+    return Music()
+
+
+def _tiktok(s):
+    from connectors.tiktok import TikTok
+    return TikTok(s.llm, s.transcription)
+
+
+def _mcp(s):
+    from connectors.mcp import MCP
+    return MCP(s.config, s.db)
+
+
+# The order is the order in the prompt; when two tools share a name, the first one wins
+FACTORIES = {"memory": _memory, "research": _research, "tasks": _tasks, "history": _history, "media": _media,
+             "voice": _voice, "images": _images, "music": _music, "tiktok": _tiktok, "mcp": _mcp}
+
+
+def create(services: Services) -> list:
+    wanted = [n.strip() for n in services.config.connectors.split(",") if n.strip()] or list(FACTORIES)
+    unknown = set(wanted) - set(FACTORIES)
+    if unknown:
+        raise ValueError(f"Unknown connectors: {', '.join(sorted(unknown))}. Known: {', '.join(FACTORIES)}")
+    connectors = []
+    for name in wanted:
+        try:
+            connectors.append(FACTORIES[name](services))
+        except Exception as e:  # a missing key or library switches off one connector, not Mia
+            logger.warning(f"Connector {name} is off: {e}")
+    logger.info(f"Connectors: {', '.join(c.name for c in connectors)}")
+    return connectors
