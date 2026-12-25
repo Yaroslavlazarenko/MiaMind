@@ -19,6 +19,7 @@ class Services:
     transcription: Any
     world_memory: Any
     gatekeeper: Any
+    diary: Any
 
 
 def _memory(s):
@@ -39,6 +40,11 @@ def _accounts(s):
 def _research(s):
     from connectors.research import Research
     return Research(s.world_memory)
+
+
+def _diary(s):
+    from connectors.diary import DiaryPages
+    return DiaryPages(s.diary)
 
 
 def _tasks(s):
@@ -92,7 +98,7 @@ def _mcp(s):
 
 
 # The order is the order in the prompt; when two tools share a name, the first one wins
-FACTORIES = {"memory": _memory, "accounts": _accounts, "groups": _groups, "research": _research, "tasks": _tasks, "background": _background, "history": _history, "media": _media,
+FACTORIES = {"memory": _memory, "accounts": _accounts, "groups": _groups, "research": _research, "diary": _diary, "tasks": _tasks, "background": _background, "history": _history, "media": _media,
              "voice": _voice, "images": _images, "music": _music, "jukebox": _jukebox, "tiktok": _tiktok, "mcp": _mcp}
 
 

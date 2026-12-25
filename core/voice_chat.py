@@ -59,6 +59,12 @@ Lines with [СИСТЕМА: ...] come from the system, nobody said them. Never r
 NOBODY = Person(None, "Кто-то")  # it is not known who speaks
 
 
+def _line(role: Any, text: str) -> str:
+    """A line of the history as Mia reads it. The words of others begin with their names."""
+    text = text.replace("🎙 ", "", 1)[:300]
+    return f"[Мия]: {text}" if role == "model" else text
+
+
 @dataclass
 class Turn:
     """One person speaking without a longer pause."""
@@ -116,6 +122,7 @@ class VoiceChat:
         self._heard: list = []      # [name, words] since the last answer
         self._said = self._hello = ""
         self._earlier: list = []    # from the history: what was said before this call
+        self._earlier_at = ""       # when the last of it was said
         self._lines: list = []      # in this call, for the next connection
         self._to_save: asyncio.Queue = asyncio.Queue()
         self._last_id = int(time.time() * 1000)
@@ -133,7 +140,7 @@ class VoiceChat:
         if before < INTERRUPT_SECONDS * RATE_IN * 2 <= self._spoken:
             if self._deciding:  # they go on talking: it is decided when they have finished
                 self._deciding.cancel()
-                self._decided(False)
+                self._deciding = None
             elif self._answering or self._unasked or not self._player.is_empty:
                 self._halt()
 
@@ -147,6 +154,8 @@ class VoiceChat:
             asyncio.get_running_loop().call_later(4, self._report, self._spoken / RATE_IN / 2, self._words_before)
         self._spoken = 0
         self._put(None)
+        if self._held and not self._deciding:
+            self._deciding = asyncio.create_task(self._decide())
         if self._halted_at:
             asyncio.get_running_loop().call_later(GO_ON_SECONDS, self._go_on)
 
@@ -190,7 +199,8 @@ class VoiceChat:
     async def run(self, occasion: str = "") -> None:
         """Talk until cancelled. `occasion` says why Mia is here."""
         chat = await self._mia.open_chat(self._chat_id, True, self._title)
-        self._earlier = [f"{m.get('role')}: {m.get('text', '')[:300]}" for m in chat.history[-RECENT_LINES:]]
+        self._earlier = [_line(m.get("role"), m.get("text", "")) for m in chat.history[-RECENT_LINES:]]
+        self._earlier_at = (chat.history[-1].get("timestamp") or "") if chat.history else ""
         saving = asyncio.create_task(self._save_lines())
         failures = 0
         listening = asyncio.create_task(self._attention.run())
@@ -262,7 +272,9 @@ class VoiceChat:
         parts = [await system_prompt(ctx, settings.get("voice_instruction") or settings.get("system_instruction") or DEFAULT_CHARACTER), await self._mia.toolbox.prompt(ctx),
                  f"Channel: {self._title}. People here now: " + (", ".join(f"{_clean(p.full_name)} ({'@' + p.username + ', ' if p.username else ''}ID {p.id})" for p in self._people()) or "nobody")]
         if earlier := self._earlier[len(self._lines):]:  # the more of this call there is, the less of the others
-            parts.append("--- EARLIER CONVERSATIONS HERE, THEY ARE OVER ---\nIf something was asked for or promised in them, for example music, do not do it now: people ask again if they still want it.\n"
+            parts.append(f"--- YOUR EARLIER CONVERSATIONS IN THIS CHANNEL{', THE LAST ONE AT ' + self._earlier_at if self._earlier_at else ''} ---\n"
+                         "You remember them: tell what they were about when somebody asks. The lines of [Мия] are your own: what they tell of studies, work and so on is your life and not that of the others. "
+                         "But they are over. If something was asked for or promised in them, for example music, do not do it now: people ask again if they still want it.\n"
                          + "\n".join(earlier))
         if self._lines:
             parts.append("--- THIS CONVERSATION SO FAR ---\n" + "\n".join(self._lines))
@@ -303,7 +315,7 @@ class VoiceChat:
                 self._turns.append(Turn(_clean(who.full_name)))
                 self._commented = self._mute = False
                 self._disturbed = bool(self._halted_at) or not self._player.is_empty
-                if self._answering and time.monotonic() - self._voice_at > 1.5:  # that answer is over, this needs a new reason
+                if self._answering and time.monotonic() - self._voice_at > 3:  # that answer is over, this needs a new reason
                     self._answer = self._answering = False
                 await self._session.begin()
                 if who is not NOBODY:
@@ -329,11 +341,10 @@ class VoiceChat:
         async for event in self._session.events():
             if isinstance(event, Heard):  # comes before the answer to it, and not at all for a noise
                 self._understood(event.text)
-            elif self._open and not self._answer and not self._deciding and not self._spoken and not isinstance(event, (TurnEnd, Interrupted)):
-                self._held.append(event)  # all the words came while people were still speaking
-                self._deciding = asyncio.create_task(self._decide())
-            elif self._deciding and (self._held or not isinstance(event, TurnEnd)):  # that would be the end of an earlier answer
-                self._held.append(event)
+            elif (self._deciding or (self._open and not self._answer)) and (self._held or not isinstance(event, (TurnEnd, Interrupted))):  # those would end an earlier answer
+                self._held.append(event)  # she begins as soon as there is a pause: nothing of it may get lost
+                if not self._deciding and not self._spoken:
+                    self._deciding = asyncio.create_task(self._decide())
             else:
                 self._happens(event)
 
@@ -394,8 +405,9 @@ class VoiceChat:
         if self._answer and not self._answering:  # she is about to answer already
             self._settle()
             return
-        if self._deciding:
-            self._deciding.cancel()
+        if self._deciding or self._held:
+            if self._deciding:
+                self._deciding.cancel()
             self._decided(False)  # what she wanted to say was an answer to the words before
         self._answer = self._answering = False
         if not self._spoken:  # otherwise somebody is speaking already: this is decided together with the next words
@@ -499,7 +511,7 @@ class VoiceChat:
 
     def _note(self, role: str, text: str) -> None:
         self._last_id += 1
-        self._lines = [*self._lines, f"{role}: {text[:300]}"][-RECENT_LINES:]
+        self._lines = [*self._lines, _line(role, text)][-RECENT_LINES:]
         self._to_save.put_nowait((role, text, self._last_id))
 
     async def _save_lines(self) -> None:

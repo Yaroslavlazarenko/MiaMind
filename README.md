@@ -38,6 +38,7 @@ The core knows nothing about Telegram, about particular tools or about a particu
 - **Long conversations.** Old messages become summaries, recent ones stay word for word.
 - **Media.** Photos, PDF, videos, round videos, stickers and TikTok links. Voice is transcribed with Groq Whisper. Only Gemini watches videos; other models get the speech and a note.
 - **Voice and pictures.** Voice messages and drawing need a Gemini key, whichever model does the talking.
+- **A life of her own.** Every few hours she continues her diary: what she did, from when to when, and what happened. So she has something to tell when you ask what is new, the same in every chat and in voice channels. Old entries become summaries, and she can search the full diary.
 - **Initiative.** Reminders and repeated tasks, her own reading on the web, and sometimes a first message.
 - **MCP.** Tools of any MCP server over HTTP or SSE.
 
@@ -116,6 +117,8 @@ docker compose exec -T bot python manage.py set voice_instruction - < voice.md
 ```
 
 `voice_instruction` is her character in voice channels. Without it she uses `system_instruction` there too, but rules for writing, such as short messages, make her dull when she speaks.
+
+The diary is written by the main model from her character, at most every `proactive.diary_interval_hours` (4) while she is awake. `proactive.diary_enabled false` stops it. First names of people from her chats are kept out of it.
 
 MCP servers are the setting `mcp_servers_config`, or `MCP_SERVERS_CONFIG` in `.env`:
 

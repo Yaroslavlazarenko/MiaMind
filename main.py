@@ -21,6 +21,7 @@ from core.live import LiveModel
 from core.llm import LIGHT, MAIN, LLM
 from core.logger import setup_logging
 from core.mia import Mia
+from core.diary import Diary
 from core.proactive import Proactive
 from core.scheduler import Scheduler
 from core.tools import Toolbox
@@ -43,8 +44,9 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
     toolbox = Toolbox([])
     gatekeeper = Gatekeeper(llm, toolbox)
     world_memory = WorldMemory(db, gatekeeper)
+    diary = Diary(db, llm, gatekeeper)
     transcription = TranscriptionService(config)
-    toolbox.connectors = connectors.create(connectors.Services(config, db, llm, transcription, world_memory, gatekeeper))
+    toolbox.connectors = connectors.create(connectors.Services(config, db, llm, transcription, world_memory, gatekeeper, diary))
     mia = Mia(db, llm, toolbox, gatekeeper, live=await _live(config, db))
     for name in names:
         mia.add_client(clients.create(name, config, mia, transcription))
@@ -61,7 +63,7 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
 
-    scheduler = Scheduler(mia, Proactive(mia, world_memory)) if background else None
+    scheduler = Scheduler(mia, Proactive(mia, world_memory, diary), diary) if background else None
     helpers = [asyncio.create_task(heartbeat_loop())] if background else []
     if alerts:
         helpers.append(asyncio.create_task(alerts.run()))

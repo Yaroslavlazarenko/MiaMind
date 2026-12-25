@@ -168,7 +168,7 @@ def test_conversation(monkeypatch):
 
         again = asyncio.create_task(VoiceChat(mia, model, client, "fake:v", "Сервер / Общий", FakePlayer(), list).run())
         await asyncio.sleep(0.2)
-        before = model.systems[2].split("EARLIER CONVERSATIONS HERE, THEY ARE OVER")[1]  # what was asked for in the last call is not a request now
+        before = model.systems[2].split("YOUR EARLIER CONVERSATIONS IN THIS CHANNEL")[1]  # what was asked for in the last call is not a request now
         assert "Мия, расскажи" in before and "THIS CONVERSATION" not in before and before.endswith(voice_chat.RULES)
         again.cancel()
         await asyncio.gather(again, return_exceptions=True)
@@ -256,6 +256,46 @@ def test_one_comment_and_no_cough(monkeypatch):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     with_mia(scenario, connectors=[Songs()])
+
+
+@needs_mongo
+def test_the_beginning_of_an_answer_is_not_lost(monkeypatch):
+    async def scenario(mia, client):
+        model, player, olya = FakeModel(), FakePlayer(), Person("fake:1", "Оля")
+        talk = VoiceChat(mia, model, client, "fake:v", "x", player, lambda: [olya])
+        task = asyncio.create_task(talk.run())
+        await asyncio.sleep(0.2)
+        session, = model.sessions
+
+        async def happens(*events):
+            for event in events:
+                session.coming.put_nowait(event)
+            await asyncio.sleep(0.05)
+        talk.hear(bytes(32000), olya)
+        await happens(Heard("У меня ничего нового."), Said("Бывает"), Sound(b"1"))  # she begins in the pause between two sentences
+        await happens(Heard("У тебя что?"), Said("Вчера "), Sound(b"2"))  # and again before the bot knows that this was all
+        assert not player.sound
+        talk.silence()
+        await happens(Said("видела кита"), Sound(b"3"))
+        assert player.sound == b"23"
+        await happens(TurnEnd())
+
+        listener, = model.listeners
+        listener.thought = ""  # it is not decided yet
+        talk.hear(bytes(32000), olya)
+        talk.silence()
+        await happens(Heard("Где?"), Said("У "), Sound(b"4"))
+        talk.hear(bytes(32000), olya)  # a chair
+        await happens(Said("маяка"), Sound(b"5"))
+        listener.thought = "к Мие"
+        talk.silence()
+        await asyncio.sleep(0.2)
+        await happens(TurnEnd())
+        assert player.sound == b"2345"
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert [m["text"] for m in (await mia.db.get_chat_context("fake:v")).history][-3:] == ["🎙 Вчера видела кита", "[Оля]: 🎙 Где?", "🎙 У маяка"]
+    with_mia(scenario)
 
 
 @needs_mongo

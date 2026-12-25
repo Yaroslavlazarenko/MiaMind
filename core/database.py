@@ -283,6 +283,7 @@ class DatabaseManager:
         self.auto_memory = self.db['auto_memory']
         self.scheduled_tasks = self.db['scheduled_tasks']
         self.links = self.db['links']
+        self.diary = self.db['diary']
 
     async def _setup_indexes(self):
         """Create necessary indexes for performance."""
@@ -290,6 +291,8 @@ class DatabaseManager:
             await self.users.create_index("telegram_id", unique=True)
             await self.groups.create_index("telegram_chat_id", unique=True)
             await self.links.create_index("members", unique=True)
+            await self.diary.create_index([("start", 1)])
+            await self.diary.create_index([("doing", "text"), ("happened", "text")], default_language="russian")
             await self.messages.create_index([("chat_id", 1), ("date", -1)])
             await self.messages.create_index([("text", "text")])
             await self.world_memory.create_index([("created_at", -1)])

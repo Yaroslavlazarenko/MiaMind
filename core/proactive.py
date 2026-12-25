@@ -28,10 +28,11 @@ class ProactiveMessageDecision(BaseModel):
 
 
 class Proactive:
-    def __init__(self, mia: Any, world_memory: WorldMemory):
+    def __init__(self, mia: Any, world_memory: WorldMemory, diary: Any = None):
         self._mia = mia
         self._db = mia.db
         self._world_memory = world_memory
+        self._diary = diary
 
     async def _settings(self) -> tuple:
         """(proactive settings, Mia's character)"""
@@ -383,6 +384,9 @@ class Proactive:
                 f"Your recent world knowledge (things you've learned from research):\n"
                 f"{world_memory_text[:3000]}\n\n"
             )
+
+        if self._diary and (own_life := await self._diary.read()):
+            prompt += f"Your own life lately (your diary; whatever you tell about yourself has to fit it):\n{own_life}\n\n"
 
         prompt += (
             "Based on the conversation history and your world knowledge, decide whether to write something.\n"

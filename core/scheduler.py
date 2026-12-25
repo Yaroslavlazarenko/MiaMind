@@ -1,4 +1,4 @@
-"""Things Mia does without being asked: scheduled tasks, her own research, writing first."""
+"""Things Mia does without being asked: scheduled tasks, her own research, her diary, writing first."""
 import asyncio
 import logging
 import random
@@ -53,10 +53,11 @@ class Scheduler:
     Settings are read again on every round, so changes work without a restart.
     """
 
-    def __init__(self, mia: Any, proactive: Any = None):
+    def __init__(self, mia: Any, proactive: Any = None, diary: Any = None):
         self._mia = mia
         self._db = mia.db
         self._proactive = proactive
+        self._diary = diary
         self._tasks: list = []
         self._running = False
 
@@ -66,7 +67,8 @@ class Scheduler:
         self._tasks.append(asyncio.create_task(self._research_loop()))
         self._tasks.append(asyncio.create_task(self._messaging_loop()))
         self._tasks.append(asyncio.create_task(self._scheduled_tasks_loop()))
-        logger.info("Scheduler started (research + messaging + scheduled_tasks loops)")
+        self._tasks.append(asyncio.create_task(self._diary_loop()))
+        logger.info("Scheduler started (research + messaging + scheduled_tasks + diary loops)")
 
     async def stop(self):
         """Cancel all background tasks gracefully."""
@@ -150,6 +152,18 @@ class Scheduler:
             except Exception as e:
                 logger.error(f"Proactive research loop error: {e}", exc_info=True)
                 await asyncio.sleep(300)  # Wait 5 min on error before retry
+
+    async def _diary_loop(self):
+        """Continues the diary while Mia is awake. The first entry of the morning covers the night."""
+        await asyncio.sleep(20)
+        while self._running:
+            try:
+                cfg = await self._get_proactive_config()
+                if cfg.get("diary_enabled", True) and self._is_awake(cfg):
+                    await asyncio.wait_for(self._diary.write(), MAX_RUN_SECONDS)
+            except Exception as e:
+                logger.warning(f"The diary has to wait: {e!r}")
+            await asyncio.sleep(900)
 
     async def _messaging_loop(self):
         """Periodically checks if Mia wants to message anyone (only during awake hours)."""

@@ -106,20 +106,20 @@ def test_check_date():
 def test_all_tools_are_described_and_names_differ():
     config = Config(_env_file=None, gemini_api_key="k")
     llm = FakeLLM()
-    made = connectors.create(connectors.Services(config, None, llm, None, None, Gatekeeper(llm, Toolbox([]))))
+    made = connectors.create(connectors.Services(config, None, llm, None, None, Gatekeeper(llm, Toolbox([])), None))
     assert [c.name for c in made] == list(connectors.FACTORIES)
     tools = [t for c in made if c.name != "mcp" for t in asyncio.run(c.tools())]
-    assert len({t.name for t in tools}) == len(tools) == 32 and all(len(t.spec.description) > 40 for t in tools)
+    assert len({t.name for t in tools}) == len(tools) == 33 and all(len(t.spec.description) > 40 for t in tools)
     assert {t.name for t in tools if t.read_only} == {"search_history", "get_history_by_date"}
 
 
 def test_choice_of_connectors():
     config = Config(_env_file=None, gemini_api_key="", connectors="history, images")
-    made = connectors.create(connectors.Services(config, None, None, None, None, None))
+    made = connectors.create(connectors.Services(config, None, None, None, None, None, None))
     assert [c.name for c in made] == ["history"]  # drawing needs a key and is left out
     config.connectors = "histori"
     with pytest.raises(ValueError, match="histori"):
-        connectors.create(connectors.Services(config, None, None, None, None, None))
+        connectors.create(connectors.Services(config, None, None, None, None, None, None))
 
 
 def test_audio_from_mcp(tmp_path):
@@ -180,9 +180,9 @@ def test_mcp_server_is_used_restarted_and_reconnected():
 def test_few_tools_in_a_voice_channel():
     """The live model calls what it sees, asked or not: every tool here has to be worth it."""
     llm = FakeLLM()
-    made = connectors.create(connectors.Services(Config(_env_file=None, gemini_api_key="k"), None, llm, None, None, Gatekeeper(llm, Toolbox([]))))
+    made = connectors.create(connectors.Services(Config(_env_file=None, gemini_api_key="k"), None, llm, None, None, Gatekeeper(llm, Toolbox([])), None))
     assert {t.name for c in made if c.name != "mcp" for t in asyncio.run(c.tools()) if t.in_voice} == {
-        "save_user_fact", "search_history", "start_background_job", "play_music", "control_music"}
+        "save_user_fact", "search_history", "search_diary", "start_background_job", "play_music", "control_music"}
 
 
 @needs_mongo

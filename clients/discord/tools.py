@@ -110,12 +110,12 @@ class DiscordTools(Connector):
         return {"result": f"You are in the voice channel {channel.name} now."}
 
     @tool(in_voice=True)
-    async def leave_voice(self, ctx: Context) -> dict:
+    async def leave_voice(self, ctx: Context) -> ToolResult:
         """Leave the voice channel. Call it when people ask you to go or the conversation is over."""
         guild = self._client.guild_of(ctx.chat.id)
         if guild and await self._client.voice.leave(guild.id):
-            return {"result": "You leave in a few seconds. Say goodbye in one or two words if you have not yet."}
-        return {"error": "You are not in a voice channel here."}
+            return ToolResult({"result": "You leave in a few seconds. Say goodbye in one or two words if you have not yet."}, silent=True)
+        return ToolResult({"error": "You are not in a voice channel here."})
 
     @tool
     async def come_to_voice_by_yourself(self, ctx: Context, enabled: bool) -> dict:
