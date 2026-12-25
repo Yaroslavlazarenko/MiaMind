@@ -85,6 +85,8 @@ class Context:
     db: Any
     llm: Any
     client: Any = None   # core.client.ChatClient
+    jobs: Any = None     # core.jobs.Jobs
+    accounts: Any = None  # core.accounts.Accounts
     sender: Optional[Person] = None  # None when Mia acts on her own, for example on a schedule
     chat_title: str = ""
     message_id: Optional[int] = None
@@ -111,7 +113,8 @@ class Tool:
     connector: str = ""
     read_only: bool = False  # safe for the gatekeeper, which only looks things up
     web: bool = False        # finds or reads pages, used for Mia's own research
-    in_chat: bool = True     # False: too slow for a live conversation
+    in_chat: bool = True     # False: too slow for a conversation, only for work in the background
+    in_voice: bool = True    # False: makes no sense while talking aloud
 
     @property
     def name(self) -> str:

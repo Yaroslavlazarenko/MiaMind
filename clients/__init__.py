@@ -8,7 +8,10 @@ def create(name: str, config, mia, transcription):
     if name == "telegram":
         from clients.telegram import TelegramClient
         return TelegramClient(config, mia, transcription)
+    if name == "discord":
+        from clients.discord import DiscordClient
+        return DiscordClient(config, mia, transcription)
     if name == "console":
         from clients.console import ConsoleClient
         return ConsoleClient(mia)
-    raise ValueError(f"Unknown client: {name!r}. Use telegram or console")
+    raise ValueError(f"Unknown client: {name!r}. Use telegram, discord or console")

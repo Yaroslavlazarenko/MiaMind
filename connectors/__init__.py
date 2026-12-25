@@ -26,6 +26,11 @@ def _memory(s):
     return Memory(s.gatekeeper)
 
 
+def _accounts(s):
+    from connectors.accounts import AccountTools
+    return AccountTools()
+
+
 def _research(s):
     from connectors.research import Research
     return Research(s.world_memory)
@@ -34,6 +39,11 @@ def _research(s):
 def _tasks(s):
     from connectors.tasks import Tasks
     return Tasks()
+
+
+def _background(s):
+    from connectors.background import Background
+    return Background()
 
 
 def _history(s):
@@ -72,7 +82,7 @@ def _mcp(s):
 
 
 # The order is the order in the prompt; when two tools share a name, the first one wins
-FACTORIES = {"memory": _memory, "research": _research, "tasks": _tasks, "history": _history, "media": _media,
+FACTORIES = {"memory": _memory, "accounts": _accounts, "research": _research, "tasks": _tasks, "background": _background, "history": _history, "media": _media,
              "voice": _voice, "images": _images, "music": _music, "tiktok": _tiktok, "mcp": _mcp}
 
 

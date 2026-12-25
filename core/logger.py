@@ -11,7 +11,7 @@ def setup_logging(quiet: bool = False):
     logger.setLevel(logging.INFO)
 
     # These write every address they call, and an address can contain a key
-    for name in ("httpx", "httpx2"):
+    for name in ("httpx", "httpx2", "websockets"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
     # Create formatters

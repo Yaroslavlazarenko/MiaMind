@@ -1,0 +1,181 @@
+"""Hearing people in a Discord voice channel.
+
+discord.py can only speak. Here the packets that arrive are taken apart: transport encryption, then Discord's
+end-to-end encryption (DAVE), then Opus. The keys for both come from discord.py's own connection.
+"""
+import logging
+import struct
+import threading
+import time
+from collections import Counter, defaultdict
+from typing import Any, Optional
+
+import discord
+import nacl.secret
+import numpy as np
+from discord.opus import Decoder, OpusError
+from discord.voice_state import VoiceConnectionState
+
+logger = logging.getLogger(__name__)
+
+if not discord.opus.is_loaded():
+    try:
+        discord.opus.load_opus("libopus.so.0")
+    except OSError:  # discord.py looks for it under other names when it is needed
+        pass
+
+try:
+    import davey
+except ImportError:  # discord.py refuses to connect without it anyway
+    davey = None
+
+RATE = 16000
+OPUS = 120                      # the payload type of speech; the others are video
+SILENCE = b"\xf8\xff\xfe"       # sent at the end of speech, never encrypted end-to-end
+MAX_BUFFER = 2 * RATE * 2       # two seconds of 16-bit sound per person
+KEEPALIVE_SECONDS = 5
+LATE_SECONDS = 0.08             # packets come every 20 ms; after this pause somebody has stopped speaking
+
+
+def to_mono_16k(pcm: bytes) -> np.ndarray:
+    """48 kHz stereo, as Discord has it, to what the live model hears."""
+    stereo = np.frombuffer(pcm, dtype=np.int16).reshape(-1, 2).astype(np.int32)
+    mono = stereo.sum(axis=1) // 2
+    return (mono[: len(mono) // 3 * 3].reshape(-1, 3).sum(axis=1) // 3).astype(np.int16)
+
+
+def open_packet(data: bytes, key: bytes) -> Optional[tuple]:
+    """(ssrc, payload) of a speech packet with the transport encryption removed; None for anything else."""
+    if len(data) < 12 + 4 + 16 or data[0] >> 6 != 2 or data[1] & 0x7F != OPUS:
+        return None
+    ssrc = struct.unpack_from(">I", data, 8)[0]
+    header = 12 + 4 * (data[0] & 0x0F)
+    extra = 0
+    if data[0] & 0x10:  # the start of the extension is readable, the rest is inside
+        extra = 4 * struct.unpack_from(">H", data, header + 2)[0]
+        header += 4
+    nonce = data[-4:] + bytes(20)
+    plain = nacl.secret.Aead(key).decrypt(data[header:-4], data[:header], nonce)
+    if data[0] & 0x20:  # padding
+        plain = plain[:-plain[-1]]
+    return ssrc, plain[extra:]
+
+
+class Ears(discord.VoiceClient):
+    """A voice connection that also hears. `take` gives the sound of everybody since the last call."""
+    supported_modes = ("aead_xchacha20_poly1305_rtpsize",)  # the one that Discord always offers
+
+    def __init__(self, client: discord.Client, channel: Any):
+        self._lock = threading.Lock()
+        self._people: dict = {}   # ssrc -> user id
+        self._decoders: dict = {}
+        self._sound: dict = defaultdict(bytearray)  # user id -> 16 kHz mono
+        self._came_at: dict = {}  # user id -> time of the last packet
+        self._reported: dict = {}
+        self._pinged = 0.0
+        self.counts: Counter = Counter()  # what became of the packets, for the log
+        super().__init__(client, channel)
+
+    def create_connection_state(self) -> VoiceConnectionState:
+        return VoiceConnectionState(self, hook=self._on_voice_event)
+
+    async def _on_voice_event(self, ws: Any, message: dict) -> None:
+        data = message.get("d") or {}
+        if message.get("op") == 5 and data.get("user_id"):
+            self._people[data["ssrc"]] = int(data["user_id"])
+
+    @property
+    def is_secure(self) -> bool:
+        """The keys are agreed on. Before that people do not hear Mia and she does not hear them."""
+        return not self._connection.dave_protocol_version or self._connection.can_encrypt
+
+    def listen(self) -> None:
+        self._connection.add_socket_listener(self._on_packet)
+
+    # --- in the thread of the connection ---
+
+    def _on_packet(self, data: bytes) -> None:
+        try:
+            opened = open_packet(data, bytes(self.secret_key))
+            if not opened or opened[1] == SILENCE or not opened[1]:
+                return
+            ssrc, payload = opened
+            self.counts["speech"] += 1
+            user_id, opus = self._remove_dave(ssrc, payload)
+            if opus is None:
+                self.counts["locked"] += 1
+                return
+            decoder = self._decoders.get(ssrc) or self._decoders.setdefault(ssrc, Decoder())
+            sound = to_mono_16k(decoder.decode(opus, fec=False)).tobytes()
+            if not self.counts["heard"]:
+                logger.info("The first speech is heard")
+            self.counts["heard"] += 1
+            speaker = user_id if user_id is not None else -ssrc
+            with self._lock:
+                self._came_at[speaker] = time.monotonic()
+                buffer = self._sound[speaker]
+                buffer += sound
+                del buffer[:-MAX_BUFFER]
+        except (OpusError, nacl.exceptions.CryptoError) as e:  # a lost piece of 20 ms, normal while keys change
+            self._report("unreadable", f"Unreadable sound: {e!r}")
+        except Exception as e:
+            self._report("broken", f"Could not take a sound packet: {e!r}")
+
+    def _remove_dave(self, ssrc: int, payload: bytes) -> tuple:
+        """(user id, opus), or (None, None) if it cannot be read yet."""
+        known = self._people.get(ssrc)
+        state = self._connection
+        session = state.dave_session
+        if not state.dave_protocol_version or session is None:
+            return known, payload
+        if not session.ready:
+            return None, None
+        # Discord does not always say who an ssrc belongs to. Only the right person's key opens the packet
+        others = [m.id for m in self.channel.members if m.id not in (known, self.user.id)] if known is None else []
+        for user_id in ([known] if known is not None else others):
+            try:
+                opus = session.decrypt(user_id, davey.MediaType.audio, payload)
+            except Exception as e:
+                self._report("dave", f"Could not decrypt sound: {e!r}")
+                continue
+            self._people[ssrc] = user_id
+            return user_id, opus
+        return None, None
+
+    def _report(self, kind: str, text: str) -> None:
+        """Not for every packet: there are fifty of them in a second."""
+        now = time.monotonic()
+        if now - self._reported.get(kind, -60.0) >= 60:
+            self._reported[kind] = now
+            logger.info(text)
+
+    # --- for the conversation ---
+
+    def take(self, samples: int) -> tuple:
+        """The next piece of sound, everybody mixed together, and the ids of those who speak.
+        Without sound but with speakers: the rest of the piece is still on its way."""
+        size, pieces, speakers, now = samples * 2, [], [], time.monotonic()
+        with self._lock:
+            for user_id, buffer in self._sound.items():
+                if not buffer:
+                    continue
+                speakers.append(user_id)
+                if len(buffer) >= size or now - self._came_at.get(user_id, 0.0) > LATE_SECONDS:
+                    pieces.append(bytes(buffer[:size]))
+                    del buffer[:size]
+        if not pieces:
+            return b"", speakers
+        mixed = np.zeros(samples, dtype=np.int32)
+        for piece in pieces:
+            sound = np.frombuffer(piece, dtype=np.int16)
+            mixed[: len(sound)] += sound
+        return np.clip(mixed, -32768, 32767).astype(np.int16).tobytes(), speakers
+
+    def keep_alive(self) -> None:
+        """Who only listens sends nothing, and routers would close the way back."""
+        if time.monotonic() - self._pinged > KEEPALIVE_SECONDS:
+            self._pinged = time.monotonic()
+            try:
+                self._connection.send_packet(struct.pack(">Q", int(self._pinged)))
+            except OSError:
+                pass

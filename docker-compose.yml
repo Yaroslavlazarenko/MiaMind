@@ -6,7 +6,10 @@ services:
       - MONGO_DB_NAME=${MONGO_DB_NAME:-gemini_bot}
       - BOT_TOKEN=${BOT_TOKEN}
       - OWNER_CHAT=${OWNER_CHAT:-}
-      - CLIENTS=${CLIENTS:-telegram}
+      - CLIENTS=${CLIENTS:-}
+      - DISCORD_TOKEN=${DISCORD_TOKEN:-}
+      - LIVE_MODEL=${LIVE_MODEL:-gemini-live}
+      - LIVE_VOICE=${LIVE_VOICE:-Fola}
       - CONNECTORS=${CONNECTORS:-}
       - MODEL=${MODEL:-}
       - LIGHT_MODEL=${LIGHT_MODEL:-}

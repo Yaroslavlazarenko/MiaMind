@@ -1,13 +1,11 @@
-[🇬🇧 English](README.md) | [🇷🇺 Русский](README.ru.md) | [🇺🇦 Українська](README.uk.md)
-
 # Mia
 
-Mia is a chat companion with a character of her own. She remembers people, sees photos and videos, listens to voice messages and answers with text, voice, pictures or music. She lives in Telegram, but Telegram is only one of her clients: the same core can talk anywhere.
+Mia is a chat companion with a character of her own. She remembers people, sees photos and videos, listens to voice messages and answers with text, voice, pictures or music. She lives in Telegram and Discord, where she also talks in voice channels. Both are only clients: the same core can talk anywhere.
 
 ## Architecture
 
 ```
-clients/      telegram/, console.py          where Mia talks
+clients/      telegram/, discord/, console.py where Mia talks
    │
 core/         mia.py, agent.py, scheduler.py  how she thinks and remembers
    │
@@ -19,7 +17,7 @@ The core knows nothing about Telegram, about particular tools or about a particu
 
 | To add | Write | Example |
 |---|---|---|
-| a place to talk: Discord, a website | a `ChatClient` in `clients/` | `clients/console.py` |
+| a place to talk: WhatsApp, a website | a `ChatClient` in `clients/` | `clients/console.py` |
 | a tool | a method with `@tool` in a `Connector` in `connectors/` | `connectors/tasks.py` |
 | a model service | an `LLMProvider` in `providers/` | `providers/openai.py` |
 
@@ -28,6 +26,9 @@ The core knows nothing about Telegram, about particular tools or about a particu
 - **Any model.** Gemini, GPT and Claude, also through gateways with the same API. The main and the light model can come from different services.
 - **Groups without spam.** The light model reads every group message and decides whether Mia should answer.
 - **Memory.** Facts about people, personal notes and the full history, with search by words and dates. A private fact stays in the chat where it was told.
+- **One person, several accounts.** Telegram and Discord accounts of the same person can share the private memory; see below.
+- **Voice channels.** She enters a Discord voice channel, listens and talks through a live model, with her usual tools and memory.
+- **Background work.** Long tasks run beside the chat, and she goes on answering. An answer that takes more than a minute moves to the background by itself.
 - **Long conversations.** Old messages become summaries, recent ones stay word for word.
 - **Media.** Photos, PDF, videos, round videos, stickers and TikTok links. Voice is transcribed with Groq Whisper. Only Gemini watches videos; other models get the speech and a note.
 - **Voice, pictures, music.** Voice messages and drawing need a Gemini key, whichever model does the talking.
@@ -61,6 +62,20 @@ docker compose up -d --build
 All variables are described in `.env.example`. For Mia to read everything in a group, make her an admin or switch off Group Privacy in @BotFather.
 
 A chat in the terminal, without Telegram: `docker compose exec bot python -m clients.console`
+
+## Discord
+
+1. Create an application at [discord.com/developers](https://discord.com/developers/applications). Under *Bot*, switch on **Message Content Intent** and copy the token.
+2. Put it into `.env` as `DISCORD_TOKEN` and run `docker compose up -d`.
+3. Send Mia an invitation to your server, in Telegram for example. She answers with a link to add her, because Discord does not let bots accept ordinary invitations. Somebody with the right to manage the server opens it once.
+
+After that she comes when she is called: "come to the voice channel", or an invitation in another chat. She leaves when she is asked to, after a minute alone, or after 20 minutes of silence. She can also come by herself whenever somebody enters a voice channel; a manager of the server asks her for that, and it is off by default.
+
+While she is in a channel, everything said there goes to the live model, and the text of the conversation is kept in the history. Tell the people there.
+
+## One person, several accounts
+
+Tell Mia in a private chat that you know each other from another account and give your username there. She sends a code to that account's private chat, and you type it where you asked. From then on facts, notes and history of these private chats are shared. It works between Telegram and Discord and between two accounts of the same service. Groups never see any of it, and Mia separates the accounts again if you ask.
 
 ## Settings
 

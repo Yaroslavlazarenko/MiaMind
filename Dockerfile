@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Switch to root for system package installation
 USER 0
-RUN dnf install -y gcc python3-devel xz \
+RUN dnf install -y gcc python3-devel xz opus \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 

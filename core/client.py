@@ -65,7 +65,8 @@ class ChatClient(ABC):
     only Telegram uses bare numbers, because its chats were here first."""
     name: str
     can_deliver: frozenset = frozenset()  # any of "voice", "image", "audio"
-    connectors: list = []                 # tools that only this client has
+    connectors: list = []                 # tools for the chats of this client
+    everywhere: list = []                 # tools of this client for the chats of all clients
     formatting: str = "Answer in plain text."
 
     @abstractmethod

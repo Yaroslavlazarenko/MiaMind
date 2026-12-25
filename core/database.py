@@ -282,12 +282,14 @@ class DatabaseManager:
         self.world_memory = self.db['world_memory']
         self.auto_memory = self.db['auto_memory']
         self.scheduled_tasks = self.db['scheduled_tasks']
+        self.links = self.db['links']
 
     async def _setup_indexes(self):
         """Create necessary indexes for performance."""
         try:
             await self.users.create_index("telegram_id", unique=True)
             await self.groups.create_index("telegram_chat_id", unique=True)
+            await self.links.create_index("members", unique=True)
             await self.messages.create_index([("chat_id", 1), ("date", -1)])
             await self.messages.create_index([("text", "text")])
             await self.world_memory.create_index([("created_at", -1)])
@@ -315,6 +317,29 @@ class DatabaseManager:
         """Close the database connection."""
         self.client.close()
         logger.info("MongoDB connection closed.")
+
+    # --- Several accounts of one person ---
+
+    async def accounts_of(self, account_id: Any) -> List[Any]:
+        """All accounts of the person, this one first. A group is only itself."""
+        found = await self.links.find_one({"members": account_id})
+        return [account_id] + [m for m in found["members"] if m != account_id] if found else [account_id]
+
+    async def link_accounts(self, one: Any, other: Any):
+        members = list(dict.fromkeys(await self.accounts_of(one) + await self.accounts_of(other)))
+        await self.links.delete_many({"members": {"$in": members}})
+        await self.links.insert_one({"members": members, "at": datetime.utcnow()})
+
+    async def separate_account(self, account_id: Any):
+        rest = (await self.accounts_of(account_id))[1:]
+        await self.links.delete_many({"members": account_id})
+        if len(rest) > 1:
+            await self.links.insert_one({"members": rest, "at": datetime.utcnow()})
+
+    async def _accounts_here(self, user_id: Any, chat_id: Any) -> List[Any]:
+        """Whose facts may be used: all accounts of the person in their own private chats, elsewhere only this one."""
+        accounts = await self.accounts_of(user_id)
+        return accounts if chat_id in accounts else [user_id]
 
     # --- System Settings ---
     async def get_system_settings(self) -> Dict[str, Any]:
@@ -446,18 +471,17 @@ class DatabaseManager:
     async def get_user_facts(self, telegram_id: int, current_chat_id: int) -> List[Dict[str, Any]]:
         """Retrieve facts about a user that are either global or explicitly scoped to the current chat.
         Filters out superseded facts and expired temporary facts, sorting by last_confirmed descending."""
-        user = await self.users.find_one({"telegram_id": telegram_id})
-        if not user:
-            return []
-
-        all_facts = user.get("facts", [])
+        accounts = await self._accounts_here(telegram_id, current_chat_id)
+        users = await self.users.find({"telegram_id": {"$in": accounts}}, {"facts": 1}).to_list(None)
+        all_facts = [f for user in users for f in user.get("facts", [])]
+        here = {current_chat_id, *accounts} if current_chat_id in accounts else {current_chat_id}
         now_utc = datetime.utcnow()
         today_str = now_utc.strftime("%Y-%m-%d")
         filtered = []
         for f in all_facts:
             if f.get("superseded_by") is not None:
                 continue
-            if f.get("chat_id") != current_chat_id and not f.get("is_global", False):
+            if f.get("chat_id") not in here and not f.get("is_global", False):
                 continue
 
             # Check if temporary fact has expired by date
@@ -486,8 +510,8 @@ class DatabaseManager:
     async def delete_user_fact(self, telegram_id: int, fact_text: str, chat_id: int):
         """Remove or mark a fact as deleted when it is no longer true or relevant."""
         try:
-            await self.users.update_one(
-                {"telegram_id": telegram_id},
+            await self.users.update_many(
+                {"telegram_id": {"$in": await self._accounts_here(telegram_id, chat_id)}},
                 {"$pull": {
                     "facts": {"fact": fact_text}
                 }}
@@ -500,8 +524,8 @@ class DatabaseManager:
         """Mark an existing fact as superseded by a new contradicting fact.
         Uses arrayFilters to find and update the specific fact in the array."""
         try:
-            await self.users.update_one(
-                {"telegram_id": telegram_id},
+            await self.users.update_many(
+                {"telegram_id": {"$in": await self._accounts_here(telegram_id, chat_id)}},
                 {"$set": {
                     "facts.$[elem].superseded_by": new_fact_text,
                 }},
@@ -523,8 +547,8 @@ class DatabaseManager:
             if expires_at is not None:
                 update_fields["facts.$[elem].expires_at"] = expires_at
 
-            await self.users.update_one(
-                {"telegram_id": telegram_id},
+            await self.users.update_many(
+                {"telegram_id": {"$in": await self._accounts_here(telegram_id, chat_id)}},
                 {"$set": update_fields},
                 array_filters=[{
                     "elem.fact": fact_text,
@@ -645,6 +669,10 @@ class DatabaseManager:
         """Save or update a personal memory note. Upserts by (chat_id, topic).
         If max_entries is exceeded, removes the least recently used entry."""
         now = datetime.utcnow()
+        # A note about the same thing may have been made in another private chat of the person
+        existing = await self.auto_memory.find_one({"chat_id": {"$in": await self.accounts_of(chat_id)}, "topic": topic}, {"chat_id": 1})
+        if existing:
+            chat_id = existing["chat_id"]
         result = await self.auto_memory.update_one(
             {"chat_id": chat_id, "topic": topic},
             {
@@ -682,13 +710,14 @@ class DatabaseManager:
         """Recall a memory by topic (case-insensitive partial match).
         Increments access_count and updates updated_at on access."""
         import re
+        chats = {"$in": await self.accounts_of(chat_id)}
         # Try exact match first, then partial
-        entry = await self.auto_memory.find_one({"chat_id": chat_id, "topic": topic})
+        entry = await self.auto_memory.find_one({"chat_id": chats, "topic": topic})
         if not entry:
             # Case-insensitive partial match
             try:
                 pattern = re.compile(re.escape(topic), re.IGNORECASE)
-                entry = await self.auto_memory.find_one({"chat_id": chat_id, "topic": pattern})
+                entry = await self.auto_memory.find_one({"chat_id": chats, "topic": pattern})
             except Exception:
                 pass
 
@@ -707,7 +736,7 @@ class DatabaseManager:
     async def get_auto_memory_topics(self, chat_id: int, limit: int = 20) -> List[Dict[str, Any]]:
         """Return topic labels and concise content previews for injection into the system prompt."""
         entries = await self.auto_memory.find(
-            {"chat_id": chat_id},
+            {"chat_id": {"$in": await self.accounts_of(chat_id)}},
             {"topic": 1, "content": 1, "updated_at": 1, "_id": 0}
         ).sort("updated_at", -1).limit(limit).to_list(None)
         

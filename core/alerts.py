@@ -68,12 +68,12 @@ class Alerts(logging.Handler):
         except Exception as e:
             logger.error(f"Could not save what was reported: {e}")
 
-    # --- did the last run end properly ---
-
     async def started(self) -> None:
+        """Note in the log if the last run did not end properly."""
         last = await self._state.find_one_and_update({"_id": "run"}, {"$set": {"stopped": False}}, upsert=True)
         if last and not last.get("stopped"):
-            self.add("Мия запустилась заново после сбоя: она упала, зависла или сервер перезагрузился. Прерванные ответы она допишет.")
+            # Only for the log: Mia is back and there is nothing to do. scripts/watch.sh tells if it goes on
+            logger.warning("The last run did not end properly: Mia crashed, hung or the server was restarted")
 
     async def stopped(self) -> None:
         await self._state.update_one({"_id": "run"}, {"$set": {"stopped": True}}, upsert=True)

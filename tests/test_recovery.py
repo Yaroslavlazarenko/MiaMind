@@ -156,13 +156,15 @@ def test_report_that_could_not_be_sent_waits(monkeypatch):
 
 
 @needs_mongo
-def test_last_run_did_not_end_properly():
+def test_last_run_did_not_end_properly(caplog):
     async def scenario(mia, _):
         found = []
         for ends_well in (True, False, True):
             alerts = Alerts(mia.db, None)
+            caplog.clear()
             await alerts.started()
-            found.append(len(alerts._waiting))
+            assert not alerts._waiting  # Mia is back: nobody has to be told
+            found.append(len(caplog.records))
             if ends_well:
                 await alerts.stopped()
         return found

@@ -19,7 +19,7 @@ class Voices(Connector):
     async def prompt(self, ctx: Context) -> str:
         return "If you want to send a voice message, you MUST call the `send_voice(text_to_speak)` tool. Do not simulate it in text."
 
-    @tool
+    @tool(in_voice=False)
     async def send_voice(self, ctx: Context, text_to_speak: str, instruction: str = "", language: str = "auto",
                          voice: Optional[str] = "female", speed: float = 1.0) -> ToolResult:
         """Send a voice message instead of a text message. Use this when you want to feel more intimate, lively, conveying genuine emotion, whispering, narrating a podcast, or when the user asks for a voice note.

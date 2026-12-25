@@ -1,4 +1,5 @@
 """How Mia comes up with an answer: asks the model, runs the tools it calls, asks again."""
+import asyncio
 import json
 import logging
 import re
@@ -13,6 +14,7 @@ from core.tools import Context, Toolbox, run_tool
 logger = logging.getLogger(__name__)
 
 MAX_TURNS = 20
+SAY_SECONDS = 20
 TEMPERATURE = 0.7
 DEFAULT_CHARACTER = "You are Mia Zareva."
 
@@ -51,17 +53,21 @@ class Agent:
         self.llm = llm
         self.toolbox = toolbox
 
-    async def answer(self, ctx: Context, text: str, media: Iterable = (), current_photos: Iterable = ()) -> Answer:
-        """Answer a message. Never raises: when the model is unavailable, `failed` is set."""
+    async def answer(self, ctx: Context, text: str, media: Iterable = (), current_photos: Iterable = (),
+                     background: bool = False) -> Answer:
+        """Answer a message. Never raises: when the model is unavailable, `failed` is set.
+
+        In the background nobody waits, so slow tools are allowed too."""
         try:
-            return await self._answer(ctx, text, list(media), set(current_photos))
+            return await self._answer(ctx, text, list(media), set(current_photos), background)
         except Exception as e:
             logger.error(f"Could not answer in chat {ctx.chat.id}: {e}", exc_info=True)
             return Answer(ERROR_TEXT, failed=True)
 
-    async def _answer(self, ctx: Context, text: str, media: list, current_photos: set) -> Answer:
+    async def _answer(self, ctx: Context, text: str, media: list, current_photos: set, background: bool) -> Answer:
         settings = await ctx.db.get_system_settings()
-        tools = {n: t for n, t in (await self.toolbox.tools(ctx.client)).items() if t.in_chat}
+        tools = {n: t for n, t in (await self.toolbox.tools(ctx.client)).items()
+                 if (t.connector != "background" if background else t.in_chat)}
         specs = [t.spec for t in tools.values()]
         system = await system_prompt(ctx, settings.get("system_instruction") or DEFAULT_CHARACTER)
         system += "\n\n" + await self.toolbox.prompt(ctx)
@@ -120,6 +126,17 @@ class Agent:
             if not final_text:
                 return Answer(NO_ANSWER_TEXT, failed=True)
         return Answer(clean_text(final_text), outbox)
+
+    async def say(self, ctx: Context, note: str, otherwise: str) -> str:
+        """A short message in Mia's words about something that has happened; `otherwise` if the model is unavailable."""
+        try:
+            settings = await ctx.db.get_system_settings()
+            system = await system_prompt(ctx, settings.get("system_instruction") or DEFAULT_CHARACTER)
+            messages = history.to_messages(ctx.chat.history[-12:]) + [Message("user", [note])]
+            return clean_text((await asyncio.wait_for(self._ask(messages, system, []), SAY_SECONDS)).text) or otherwise
+        except Exception as e:
+            logger.warning(f"Could not put it into words: {e!r}")
+            return otherwise
 
     async def _ask(self, messages: list, system: str, specs: list, use_tools: bool = True) -> Reply:
         return await self.llm.generate(messages, system=system, tools=specs, use_tools=use_tools, temperature=TEMPERATURE)

@@ -4,12 +4,15 @@ import logging
 import time
 from typing import Any, Optional
 
-from core import history
+from core import history, jobs
+from core.accounts import Accounts
 from core.agent import Agent
 from core.client import Answer, Batch, ChatClient, Incoming, NotAllowed, NotDelivered
 from core.database import ChatContext, DatabaseManager
 from core.gatekeeper import Gatekeeper
 from core.inbox import Inbox
+from core.jobs import Jobs
+from core.live import LiveModel
 from core.llm import LLM
 from core.tools import Context, Person, Toolbox
 
@@ -18,17 +21,26 @@ logger = logging.getLogger(__name__)
 # People split a thought into several messages: wait this long after the last one before answering
 QUIET_SECONDS = 3.0
 FINISH_SECONDS = 4.0  # what is not ready by then is answered after the restart
-MAX_ANSWER_SECONDS = 20 * 60  # a tool that never returns must not silence a chat for good
+MAX_ANSWER_SECONDS = 10 * 60  # long work goes to the background, this is for something that hangs
+DETACHED = (
+    "[СИСТЕМА: Ответ на последнее сообщение требует долгой работы. Он уже отделён в отдельную сессию и делается там, "
+    "результат придёт отдельным сообщением, а ты свободна и можешь общаться дальше. Скажи об этом собеседнику одной короткой "
+    "фразой в своём стиле. Не давай результат, не выдумывай его и не называй сроков.]")
+DETACHED_TEXT = "Это надолго, занимаюсь отдельно и напишу, как будет готово. А пока можем болтать дальше)"
 
 
 class Mia:
-    def __init__(self, db: DatabaseManager, llm: LLM, toolbox: Toolbox, gatekeeper: Gatekeeper):
+    def __init__(self, db: DatabaseManager, llm: LLM, toolbox: Toolbox, gatekeeper: Gatekeeper,
+                 live: Optional[LiveModel] = None):
         self.db = db
         self.llm = llm
         self.toolbox = toolbox
         self.agent = Agent(llm, toolbox)
         self.gatekeeper = gatekeeper
+        self.live = live  # for voice channels
         self.inbox = Inbox(db)
+        self.jobs = Jobs(self)
+        self.accounts = Accounts(self)
         self.clients: dict = {}
         self._locks: dict = {}
         self._queues: dict = {}   # chat id -> messages that wait for an answer
@@ -40,6 +52,7 @@ class Mia:
 
     def add_client(self, client: ChatClient) -> None:
         self.clients[client.name] = client
+        self.toolbox.connectors += client.everywhere
 
     def client_for(self, chat_id: Any) -> Optional[ChatClient]:
         name = chat_id.partition(":")[0] if isinstance(chat_id, str) else "telegram"
@@ -62,7 +75,7 @@ class Mia:
         return await self.db.get_or_create_user(telegram_id=user_id, **names)
 
     def context(self, chat: ChatContext, client: Optional[ChatClient], **details: Any) -> Context:
-        return Context(chat=chat, db=self.db, llm=self.llm, client=client, **details)
+        return Context(chat=chat, db=self.db, llm=self.llm, client=client, jobs=self.jobs, accounts=self.accounts, **details)
 
     # --- incoming messages ---
 
@@ -85,6 +98,7 @@ class Mia:
             logger.info(f"Continuing with {len(found)} message(s) from before the restart")
         for name, chat_id, is_group, title, message in found:
             await self.receive(self.clients[name], chat_id, is_group, title, message)
+        await self.jobs.resume()
 
     def _start_worker(self, client: ChatClient, chat_id: Any, is_group: bool, title: str) -> None:
         worker = self._workers.get(chat_id)
@@ -135,12 +149,30 @@ class Mia:
                 ctx.profile = await client.profile(ctx)
                 # Saved before the answer, so that nothing is lost if Mia is restarted meanwhile
                 await self._remember(chat, items, pending=True)
-                answer = await self.agent.answer(ctx, batch.text, batch.media, [i.photo_id for i in items if i.photo_id])
+                answer = await self._answer_or_detach(ctx, batch)
                 for item in items:
                     chat.confirm_message(item.message_id)
+                if answer is None:
+                    answer = Answer(await self.agent.say(ctx, DETACHED, DETACHED_TEXT))
 
             await self.send(client, chat, answer, reply_to=last.message_id if chat.is_group else None, answered=items)
             await history.compact(chat, self.gatekeeper)
+
+    async def _answer_or_detach(self, ctx: Context, batch: Batch) -> Optional[Answer]:
+        """The answer, or None if it takes long and goes on in a session of its own."""
+        photos = [i.photo_id for i in batch.items if i.photo_id]
+        working = asyncio.create_task(self.agent.answer(ctx, batch.text, batch.media, photos))
+        try:
+            done, _ = await asyncio.wait([working], timeout=jobs.PATIENCE_SECONDS)
+        except asyncio.CancelledError:
+            working.cancel()
+            raise
+        if done:
+            return working.result()
+        logger.info(f"The answer in chat {ctx.chat.id} takes long and goes on in the background")
+        asked = "\n".join(i.text for i in batch.items if i.text)
+        await self.jobs.adopt(ctx, asked.replace("\n", " ")[:120] or "ответ на сообщение", asked, working)
+        return None
 
     async def _remember(self, chat: ChatContext, items: list, pending: bool = False) -> None:
         for item in items:
@@ -185,6 +217,7 @@ class Mia:
             for worker in late:
                 worker.cancel()
             await asyncio.gather(*late, return_exceptions=True)
+        await self.jobs.close()
         await self.toolbox.close()
 
 

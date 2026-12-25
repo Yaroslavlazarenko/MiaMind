@@ -4,10 +4,10 @@ import pathlib
 
 ROOT = pathlib.Path(__file__).parent.parent
 FORBIDDEN = {
-    "core": {"aiogram", "google", "openai", "anthropic", "mcp", "clients", "connectors", "providers"},
-    "connectors": {"aiogram", "google", "openai", "anthropic", "clients", "providers"},
+    "core": {"aiogram", "discord", "google", "openai", "anthropic", "mcp", "clients", "connectors", "providers"},
+    "connectors": {"aiogram", "discord", "google", "openai", "anthropic", "clients", "providers"},
     "clients": {"google", "openai", "anthropic", "mcp", "connectors", "providers"},
-    "providers": {"aiogram", "mcp", "clients", "connectors"},
+    "providers": {"aiogram", "discord", "mcp", "clients", "connectors"},
 }
 
 

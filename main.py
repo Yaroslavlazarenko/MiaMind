@@ -1,6 +1,6 @@
 """Puts Mia together: database, model, connectors, core and clients.
 
-  python main.py               the clients from CLIENTS (Telegram by default), with tasks and Mia's own initiative
+  python main.py               every client that has a token (or those in CLIENTS), with tasks and Mia's own initiative
   python -m clients.console    a chat in the terminal
 """
 import asyncio
@@ -17,6 +17,7 @@ from core.config import Config
 from core.database import DatabaseManager
 from core.gatekeeper import Gatekeeper
 from core.heartbeat import heartbeat_loop, start_watchdog
+from core.live import LiveModel
 from core.llm import LIGHT, MAIN, LLM
 from core.logger import setup_logging
 from core.mia import Mia
@@ -34,7 +35,7 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
     if background:
         start_watchdog()
     config = Config()
-    names = client_names or [n.strip() for n in config.clients.split(",") if n.strip()]
+    names = client_names or config.client_names()
     db = DatabaseManager(uri=config.mongo_uri, db_name=config.mongo_db_name)
     await db.connect()
 
@@ -44,7 +45,7 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
     world_memory = WorldMemory(db, gatekeeper)
     transcription = TranscriptionService(config)
     toolbox.connectors = connectors.create(connectors.Services(config, db, llm, transcription, world_memory, gatekeeper))
-    mia = Mia(db, llm, toolbox, gatekeeper)
+    mia = Mia(db, llm, toolbox, gatekeeper, live=await _live(config, db))
     for name in names:
         mia.add_client(clients.create(name, config, mia, transcription))
 
@@ -95,6 +96,16 @@ async def run(client_names: Optional[list] = None, background: bool = True) -> i
             await client.close()
         await db.close()
     return 1 if failed else 0
+
+
+async def _live(config: Config, db: DatabaseManager) -> Optional[LiveModel]:
+    """The model for voice channels; needs a Gemini key, whichever model writes in chats."""
+    settings = await db.get_system_settings()
+    key = settings.get("gemini_api_key") or next(iter(config.get_all_api_keys()), "")
+    if not key:
+        return None
+    from providers.live import GeminiLive
+    return GeminiLive(key, settings.get("gemini_base_url") or config.gemini_base_url, config.live_model, config.live_voice)
 
 
 async def _alerts(config: Config, mia: Mia) -> Optional[Alerts]:

@@ -292,6 +292,9 @@ class Proactive:
             }
         }).to_list(None)
 
+        if not is_group:
+            chats = [c for c in chats if await self._is_main_account(c)]
+
         # Apply probability filter
         probability = cfg.get("messaging_probability", 0.3)
         filtered = [c for c in chats if random.random() < probability]
@@ -299,6 +302,13 @@ class Proactive:
         logger.info(f"Proactive messaging: {len(chats)} eligible {'groups' if is_group else 'users'}, "
                      f"{len(filtered)} passed probability filter ({probability})")
         return filtered
+
+    async def _is_main_account(self, user: dict) -> bool:
+        """Of several accounts of one person, only the one used last gets a message."""
+        used = user["proactive"]["last_user_message_at"]
+        others = (await self._db.accounts_of(user["telegram_id"]))[1:]
+        return not others or not await self._db.users.find_one(
+            {"telegram_id": {"$in": others}, "proactive.last_user_message_at": {"$gt": used}}, {"_id": 1})
 
     async def _try_send_proactive(self, chat_doc: dict, is_group: bool,
                                     character: str,

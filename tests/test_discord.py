@@ -1,0 +1,386 @@
+import asyncio
+import struct
+import time
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
+
+import discord
+import numpy as np
+import pytest
+from discord.opus import Decoder, Encoder
+
+from clients.discord import app, delivery, ears, tools, voice
+from conftest import needs_mongo, with_mia
+from core.client import Answer, NotAllowed, NotDelivered
+from core.tools import Audio, ClientAction, Image, Person, Voice
+
+NOW = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+KEY = bytes(range(32))
+
+
+# --- sound ---
+
+def tone(seconds, rate=48000, channels=2, size=8000):
+    wave = (np.sin(np.arange(int(seconds * rate)) * 2 * np.pi * 440 / rate) * size).astype(np.int16)
+    return np.repeat(wave, channels).tobytes()
+
+
+def packet(payload, ssrc=7, number=1, key=KEY, extension=b""):
+    """Built by discord.py itself where it can."""
+    speaker = NS(secret_key=key, _incr_nonce=number, checked_add=lambda *a: None)
+    header = bytearray(struct.pack(">BBHII", 0x90 if extension else 0x80, 0x78, number, number * 960, ssrc))
+    if extension:
+        header += struct.pack(">HH", 0xBEDE, len(extension) // 4)
+    return bytes(discord.VoiceClient._encrypt_aead_xchacha20_poly1305_rtpsize(speaker, header, extension + payload))
+
+
+def test_packets():
+    assert ears.open_packet(packet(b"opus!"), KEY) == (7, b"opus!")
+    assert ears.open_packet(packet(b"opus!", extension=b"12345678"), KEY) == (7, b"opus!")
+    assert ears.open_packet(b"\x80\xc8" + bytes(60), KEY) is None and ears.open_packet(b"x", KEY) is None  # reports, rubbish
+
+
+def listening(members=(), dave=None):
+    e = object.__new__(ears.Ears)
+    e.__dict__.update(_people={}, _decoders={}, _came_at={}, _reported={}, _pinged=0.0, counts=ears.Counter())
+    e._lock, e._sound = ears.threading.Lock(), ears.defaultdict(bytearray)
+    e._connection = NS(secret_key=KEY, dave_protocol_version=1 if dave else 0, dave_session=dave, can_encrypt=bool(dave), user=NS(id=99))
+    e.channel, e.client = NS(members=[NS(id=m) for m in members]), NS(user=NS(id=99))
+    return e
+
+
+class FakeDave:
+    """Opens a packet only for the person who has sent it."""
+    ready = True
+
+    def decrypt(self, user_id, kind, data):
+        if data[:2] != bytes([user_id, 0]):
+            raise ValueError("wrong key")
+        return data[2:]
+
+
+def test_hearing_people(monkeypatch):
+    monkeypatch.setattr(ears.Ears, "secret_key", property(lambda self: list(KEY)), raising=False)
+    monkeypatch.setattr(ears.Ears, "user", property(lambda self: NS(id=99)), raising=False)
+    encoder, sound = Encoder(), tone(0.4)
+    frames = [encoder.encode(sound[i:i + 3840], 960) for i in range(0, len(sound), 3840)]
+    e = listening(members=[99, 1, 2], dave=FakeDave())
+    for i, frame in enumerate(frames, 1):
+        e._on_packet(packet(bytes([2, 0]) + frame, number=i))  # Discord has not said who this is
+    e._on_packet(packet(ears.SILENCE, number=50))
+    e._on_packet(packet(b"\x05\x05broken", number=51))
+    heard = b""
+    while (piece := e.take(640))[0]:
+        assert piece[1] == [2]
+        heard += piece[0]
+    assert e.counts['heard'] == len(frames) and e.is_secure
+    assert len(heard) == 0.4 * 16000 * 2 and e._people == {7: 2}
+    wave = np.frombuffer(heard, dtype=np.int16)[2000:]
+    assert 4000 < wave.max() < 9000 and abs(np.argmax(np.abs(np.fft.rfft(wave))) * 16000 / len(wave) - 440) < 10
+
+
+def test_encryption_library_fits():
+    """From 0.2 on davey waits for calls that discord.py 2.7.1 does not make, and everything stays silent."""
+    assert discord.__version__ != "2.7.1" or not hasattr(ears.davey.DaveSession, "execute_transition")
+
+
+def test_mixing_waits_for_the_rest():
+    e = listening()
+    e._sound[1] += np.full(320, 30000, dtype=np.int16).tobytes()
+    e._came_at[1] = time.monotonic()
+    assert e.take(640) == (b"", [1])  # half a piece: the other half is on its way
+    e._sound[1] += np.full(320, 30000, dtype=np.int16).tobytes()
+    e._sound[2] += np.full(640, 30000, dtype=np.int16).tobytes()
+    mixed, speakers = e.take(640)
+    assert speakers == [1, 2] and set(np.frombuffer(mixed, dtype=np.int16)) == {32767} and e.take(640) == (b"", [])
+
+
+def test_speaking():
+    started = []
+    connection = NS(is_connected=lambda: True, is_playing=lambda: bool(started), play=lambda source, **k: started.append(k),
+                    loop=NS(call_soon_threadsafe=lambda f: f()))
+    mouth = voice.Mouth(connection)
+    mouth.play(tone(0.05, rate=24000, channels=1))
+    mouth.play(tone(0.05, rate=24000, channels=1))
+    assert len(started) == 1 and not mouth.is_empty
+    frames = []
+    while frame := mouth.read():
+        frames.append(frame)
+    assert len(frames) == 5 + mouth.WAIT_FRAMES - 1 and all(len(f) == 3840 for f in frames)
+    Decoder().decode(Encoder().encode(frames[0], 960))
+    mouth.play(b"\1\0" * 5000)
+    mouth.clear()
+    assert mouth.is_empty
+
+
+@needs_mongo
+def test_call_passes_sound_and_ends(monkeypatch):
+    class Talk:
+        last_sound = time.monotonic()
+
+        def __init__(self, *_):
+            self.log = []
+
+        async def run(self, occasion):
+            await asyncio.sleep(60)
+
+        def hear(self, pcm, speakers):
+            self.log.append(speakers)
+
+        def quiet(self, pcm):
+            self.log.append("quiet")
+
+        def silence(self):
+            self.log.append("silence")
+    monkeypatch.setattr(voice, "VoiceChat", Talk)
+    monkeypatch.setattr(voice, "TAIL_SECONDS", 0.2)
+    monkeypatch.setattr(voice, "ALONE_SECONDS", 0.4)
+
+    async def scenario(mia, _):
+        olya, gone = NS(id=1, bot=False, display_name="Оля", name="o"), []
+        e = listening()
+        channel = NS(id=5, name="Общий", guild=NS(name="Сервер", id=3), members=[olya, NS(id=99, bot=True, display_name="Mia")])
+
+        async def disconnect(force):
+            gone.append(force)
+        e.channel = channel
+        e.listen, e.keep_alive, e.is_connected, e.disconnect = (lambda: None), (lambda: None), (lambda: True), disconnect
+        call = voice.Call(mia, None, channel, e)
+        task = asyncio.create_task(call.run(""))
+        e._sound[1] += bytes(640 * 2 * 2)
+        await asyncio.sleep(0.6)
+        assert call.chat.log[:3] == [["Оля"], ["Оля"], "quiet"] and call.chat.log[-1] == "silence" and call.people()[0].id == "discord:1"
+        assert not task.done()
+        channel.members = [NS(id=99, bot=True)]
+        await asyncio.wait_for(task, 2)
+        assert gone == [True]
+    with_mia(scenario)
+
+
+# --- text ---
+
+class Channel:
+    def __init__(self, *errors, guild=None):
+        self.id, self.guild, self.posts, self.errors, self.reactions = 5, guild, [], list(errors), []
+
+    async def send(self, content=None, file=None, reference=None, allowed_mentions=None):
+        if self.errors and (error := self.errors.pop(0)):
+            raise error
+        self.posts.append((content, file.filename if file else None, reference))
+        files = [NS(id=9, content_type="image/png")] if file and file.filename.endswith("png") else []
+        return NS(id=100 + len(self.posts), created_at=NOW, attachments=files, channel=self)
+
+    def get_partial_message(self, number):
+        async def add_reaction(emoji):
+            self.reactions.append((number, emoji))
+        return NS(to_reference=lambda **_: number, add_reaction=add_reaction)
+
+
+def deliver(channel, answer, reply_to=None):
+    async def collect():
+        return [s async for s in delivery.deliver(channel, answer, reply_to)]
+    return asyncio.run(collect())
+
+
+def test_delivery(tmp_path):
+    channel = Channel()
+    sent = deliver(channel, Answer("слово " * 700), 3)
+    assert len(sent) == 3 and all(len(p[0]) <= 2000 for p in channel.posts) and [p[2] for p in channel.posts] == [3, None, None]
+    song = tmp_path / "a.mp3"
+    song.write_bytes(b"x")
+    channel = Channel()
+    sent = deliver(channel, Answer("Держи", [Image(b"x", "кот"), ClientAction("reaction", {"emoji": "🔥", "message_id": 3}),
+                                            Audio("Песня", "Кто/то", path=str(song)), Audio("Б", "А", url="http://x")]))
+    assert [p[:2] for p in channel.posts] == [("Держи", "mia.png"), (None, "Кто_то - Песня.mp3"), ("А - Б\nhttp://x", None)]
+    assert sent[0].photo_id == "5-101-9" and channel.reactions == [(3, "🔥")]
+    channel = Channel()
+    assert deliver(channel, Answer("то же", [Voice(b"x", "привет")]))[0].text.endswith("привет") and len(channel.posts) == 1
+
+
+def test_delivery_trouble():
+    forbidden = discord.Forbidden(NS(status=403, reason="no"), "Missing Permissions")
+    with pytest.raises(NotAllowed):
+        deliver(Channel(forbidden), Answer("а"))
+    with pytest.raises(NotDelivered):
+        deliver(Channel(OSError("down")), Answer("а"))
+    assert delivery.split_text("") == [] and delivery.split_text("а" * 4001) == ["а" * 2000, "а" * 2000, "а"]
+
+
+class Mia:
+    """Takes what the client passes on."""
+    live = object()
+
+    def __init__(self, db):
+        self.db, self.got = db, []
+
+    async def open_chat(self, chat_id, group, title="", sender=None):
+        return NS(is_disabled=False, responds_to=lambda kind: True)
+
+    async def receive(self, client, chat_id, group, title, message):
+        self.got.append((chat_id, group, title, message))
+
+
+def make_client(db, owner="42"):
+    mia = Mia(db)
+    client = app.DiscordClient(NS(discord_token="x", owner_chat=owner), mia, NS(is_configured=True, transcribe_audio=speech))
+    client.bot._connection.user = NS(id=99, display_name="Mia")
+    client.bot._connection.application_id = 123
+    return client, mia
+
+
+async def speech(data):
+    return "слышу"
+
+
+def message(content="", guild=NS(id=3, name="Сервер"), files=(), **more):
+    fields = {"id": 1, "content": content, "clean_content": content, "guild": guild, "channel": NS(id=5, name="общий", guild=guild),
+              "author": NS(id=7, bot=False, display_name="Оля", name="olya"), "type": discord.MessageType.default, "reference": None,
+              "created_at": NOW, "attachments": list(files), "stickers": []}
+    return NS(**{**fields, **more})
+
+
+def attachment(kind, name="a", data=b"data", size=10):
+    async def read():
+        return data
+    return NS(id=9, content_type=kind, filename=name, size=size, read=read)
+
+
+@needs_mongo
+def test_messages_reach_the_core():
+    from io import BytesIO
+
+    from PIL import Image as Picture
+    picture = BytesIO()
+    Picture.new("RGB", (10, 10)).save(picture, "PNG")
+
+    async def scenario(real, _):
+        client, mia = make_client(real.db)
+        for m in (message("Мия, привет"), message("лично", guild=None), message("бот", author=NS(id=8, bot=True)),
+                  message("вот", files=[attachment("image/png", data=picture.getvalue())]), message(files=[attachment("audio/ogg")]),
+                  message(files=[attachment("video/mp4", size=10 ** 8)]), message(files=[attachment("text/plain", "a.txt", "текст".encode())])):
+            await client.on_message(m)
+        plain, private, photo, sound, large, text = mia.got
+        assert plain[:3] == ("discord:5", True, "Сервер / общий") and plain[3].text == "[Оля]: Мия, привет" and plain[3].timestamp == "2026-01-01 12:00"
+        assert private[:3] == ("discord:7", False, "") and private[3].text == "лично" and private[3].sender.id == "discord:7"
+        assert photo[3].photo_id == "5-1-9" and photo[3].media.mime == "image/jpeg" and "FileID: 5-1-9" in photo[3].db_text
+        assert sound[3].text == sound[3].db_text == "[Оля]: 🎤 [Голосовое]: слышу" and "too large" in large[3].text and "текст" in text[3].text
+        await client.close()
+    with_mia(scenario)
+
+
+# --- invitations ---
+
+class Server:
+    def __init__(self, *channels):
+        self.id, self.name, self.me, self.voice_channels = 3, "Сервер", "me", list(channels)
+
+    def get_channel(self, number):
+        return next((c for c in self.voice_channels if c.id == number), None)
+
+
+def voice_channel(number, name, people=0, enter=True):
+    rights = NS(view_channel=True, connect=enter, speak=enter)
+    fake = type("FakeVoice", (discord.VoiceChannel,), {
+        "members": property(lambda self: [NS(bot=False, id=i) for i in range(people)]), "permissions_for": lambda self, who: rights})
+    f = object.__new__(fake)
+    f.id, f.name = number, name
+    return f
+
+
+@needs_mongo
+def test_called_to_discord_from_another_chat(monkeypatch):
+    async def scenario(mia, telegram):
+        client = app.DiscordClient(NS(discord_token="x", owner_chat="42"), mia, None)
+        client.bot._connection.application_id = 123
+        joined, server = [], Server(voice_channel(10, "Пусто"), voice_channel(11, "Общий", people=2), voice_channel(12, "Закрыт", 9, False))
+
+        async def join(channel, occasion=""):
+            joined.append((channel.name, occasion))
+            return ""
+
+        async def look_up(link):
+            return 3, "Сервер", 10 if "voice" in link else 77
+        guilds = {}
+        monkeypatch.setattr(app.DiscordClient, "is_ready", True)
+        client.voice.join, client.look_up, client.bot.get_guild = join, look_up, guilds.get
+        toolbox = {t.name: t for t in await client.everywhere[0].tools()}
+        ctx = mia.context(await mia.open_chat("fake:g", True, "Группа"), telegram, sender=Person("fake:1", "Оля"), chat_title="Группа")
+
+        async def call(link):
+            return await toolbox["go_to_discord"].run(ctx, {"link": link})
+        first = await call("https://discord.gg/abc")
+        assert "client_id=123" in first["link_to_add_you"] and "guild_id=3" in first["link_to_add_you"] and not joined
+        await client.on_new_server(server)  # somebody has opened the link
+        assert joined[0][0] == "Общий" and "Оля" in joined[0][1] and "Сервер" in telegram.sent[0]
+        await client.on_new_server(server)  # nobody has called now
+        assert len(joined) == 1 and len(telegram.sent) == 1
+        guilds[3] = server
+        assert "Пусто" in (await call("https://discord.gg/voice"))["result"] and "Общий" in (await call("https://discord.gg/abc"))["result"]
+        assert (await toolbox["discord_status"].run(ctx, {}))["servers"] == []  # only the owner sees where she is
+
+        member = NS(bot=False, guild=NS(id=3), display_name="Ян")
+        await client.on_voice_state(member, NS(channel=None), NS(channel=server.voice_channels[1]))
+        assert len(joined) == 3
+        await client.set_comes_by_herself(3, True)
+        await client.on_voice_state(member, NS(channel=None), NS(channel=server.voice_channels[1]))
+        assert len(joined) == 4
+        await client.close()
+    with_mia(scenario)
+
+
+def test_links():
+    async def fetch(code, with_counts):
+        if code == "old":
+            raise discord.NotFound(NS(status=404, reason="no"), "Unknown Invite")
+        return NS(guild=NS(id=3, name="С") if code != "dm" else None, channel=NS(id=4))
+    bot = NS(fetch_invite=fetch, get_guild=lambda n: None)
+
+    def look_up(link):
+        return asyncio.run(tools.look_up(bot, link))
+    assert look_up("заходи https://discord.gg/a-B1") == (3, "С", 4) == look_up("discord.com/invite/x")
+    assert look_up("https://discord.com/channels/3/8") == (3, "", 8)
+    for wrong in ("https://discord.gg/old", "https://discord.gg/dm", "https://example.com"):
+        with pytest.raises(ValueError):
+            look_up(wrong)
+
+
+@needs_mongo
+def test_wrong_token_does_not_stop_mia(monkeypatch):
+    async def refuse(self, token):
+        raise discord.LoginFailure("Improper token")
+    monkeypatch.setattr(app.Bot, "start", refuse)
+
+    async def scenario(mia, _):
+        client = app.DiscordClient(NS(discord_token="x", owner_chat=""), mia, None)
+        running = asyncio.create_task(client.run())
+        await asyncio.sleep(0.1)
+        assert not running.done()
+        await client.stop()
+        await asyncio.wait_for(running, 1)
+        await client.close()
+    with_mia(scenario)
+
+
+@needs_mongo
+def test_stops_while_connected(monkeypatch):
+    """Otherwise every restart looks like a crash."""
+    closed = asyncio.Event()
+
+    async def start(self, token):
+        await closed.wait()
+
+    async def close(self):
+        closed.set()
+    monkeypatch.setattr(app.Bot, "start", start)
+    monkeypatch.setattr(app.Bot, "close", close)
+
+    async def scenario(mia, _):
+        client = app.DiscordClient(NS(discord_token="x", owner_chat=""), mia, None)
+        running = asyncio.create_task(client.run())
+        await asyncio.sleep(0.05)
+        await client.stop()
+        await asyncio.wait_for(running, 1)
+        assert not client._connection.done()  # the last answers can still be sent
+        await asyncio.wait_for(client.close(), 1)
+        assert client._connection.done()
+    with_mia(scenario)

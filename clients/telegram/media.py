@@ -1,7 +1,6 @@
 """Downloading files from Telegram and making them small enough for a model."""
 import asyncio
 import html
-import io
 import logging
 import os
 import tempfile
@@ -9,7 +8,8 @@ from collections import OrderedDict
 from typing import Optional
 
 from aiogram import Bot
-from PIL import Image
+
+from core.pictures import CLOSE, RECENT, shrink
 
 logger = logging.getLogger(__name__)
 
@@ -38,22 +38,10 @@ async def download(bot: Bot, file_id: str, limit: int) -> Optional[bytes]:
         return None
 
 
-def _shrink(data: bytes, forms: tuple, max_bytes: int) -> Optional[bytes]:
-    """The picture as JPEG in the first of the forms (longest side, quality) that is small enough."""
-    picture = Image.open(io.BytesIO(data)).convert("RGB")
-    for size, quality in forms:
-        copy, out = picture.copy(), io.BytesIO()
-        copy.thumbnail(size, Image.Resampling.LANCZOS)
-        copy.save(out, format="JPEG", quality=quality)
-        if out.tell() <= max_bytes:
-            return out.getvalue()
-    return None
-
-
 async def _image(bot: Bot, file_id: str, forms: tuple, max_bytes: int) -> Optional[bytes]:
     data = await download(bot, file_id, MAX_IMAGE_DOWNLOAD)
     try:
-        return await asyncio.to_thread(_shrink, data, forms, max_bytes) if data else None
+        return await asyncio.to_thread(shrink, data, forms, max_bytes) if data else None
     except Exception as e:
         logger.error(f"Could not read a picture: {e}")
         return None
@@ -61,7 +49,7 @@ async def _image(bot: Bot, file_id: str, forms: tuple, max_bytes: int) -> Option
 
 async def image(bot: Bot, file_id: str) -> Optional[bytes]:
     """A picture to look at closely."""
-    return await _image(bot, file_id, (((2560, 1440), 85), ((1920, 1080), 85), ((1280, 720), 85)), MAX_MEDIA_BYTES)
+    return await _image(bot, file_id, CLOSE, MAX_MEDIA_BYTES)
 
 
 async def small_image(bot: Bot, file_id: str) -> Optional[bytes]:
@@ -69,7 +57,7 @@ async def small_image(bot: Bot, file_id: str) -> Optional[bytes]:
     if file_id in _small_images:
         _small_images.move_to_end(file_id)
         return _small_images[file_id]
-    data = await _image(bot, file_id, (((1024, 1024), 75), ((768, 768), 70), ((512, 512), 65)), 900 * 1024)
+    data = await _image(bot, file_id, RECENT, 900 * 1024)
     if data:
         _small_images[file_id] = data
         while len(_small_images) > SMALL_IMAGES_KEPT:

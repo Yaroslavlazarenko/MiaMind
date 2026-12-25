@@ -7,11 +7,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Config(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # Where Mia talks and which tools she has, separated by commas. No connectors listed means all of them.
-    clients: str = "telegram"
+    # Where Mia talks and which tools she has, separated by commas. Nothing listed means everything that is set up.
+    clients: str = ""
     connectors: str = ""
 
-    bot_token: str = ""
+    bot_token: str = ""      # Telegram
+    discord_token: str = ""
     owner_chat: str = ""  # where Mia reports errors: your Telegram id; she must know this chat already
 
     # `provider:model`, for example `anthropic:claude-opus-5-6`; without a provider it is a Gemini model.
@@ -31,11 +32,19 @@ class Config(BaseSettings):
     gemini_api_model: str = "gemini-3.5-flash"
     gemini_gatekeeper_model: str = "gemini-3.1-flash-lite"
 
+    # Talking aloud in voice channels
+    live_model: str = "gemini-live"
+    live_voice: str = "Fola"
+
     groq_api_key: str = ""  # speech recognition
     mcp_servers_config: str = "{}"
 
     mongo_uri: str = "mongodb://localhost:27017"
     mongo_db_name: str = "gemini_bot"
+
+    def client_names(self) -> List[str]:
+        named = [n.strip() for n in self.clients.split(",") if n.strip()]
+        return named or [n for n, token in (("telegram", self.bot_token), ("discord", self.discord_token)) if token] or ["telegram"]
 
     def get_all_api_keys(self) -> List[str]:
         """All Gemini keys without repetitions, the main one first."""

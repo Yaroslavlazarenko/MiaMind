@@ -1,4 +1,7 @@
 aiogram==3.34.0
+discord.py[voice]==2.7.1
+# discord.py 2.7.1 does not switch the keys of davey 0.2: nobody would hear Mia, and she would hear nobody
+davey==0.1.7
 motor==3.7.1
 google-genai==3.11.1
 openai==3.76.1
