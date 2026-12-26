@@ -11,7 +11,7 @@ from core.live import LiveModel, LiveSession, Said
 
 logger = logging.getLogger(__name__)
 
-THOUGHT_SECONDS = 3  # nearly always it takes less than one
+THOUGHT_SECONDS = 2.5  # nearly always it takes less than one
 MAX_SILENT = 3       # times without a thought, then the session is replaced
 
 TASK = """You are the attention of Mia, a companion who sits with people in a voice channel. You are not Mia. Nobody hears you, you only think aloud, and you never answer people. A card before every speech shows who speaks, who is there, what Mia has said just before, if anything, and which music is playing.
@@ -22,7 +22,7 @@ After every speech you have exactly one of three thoughts and say nothing else:
 "к Мие" - the speech is complete and said to Mia:
 - They say her name (Мия, Mia), also the name alone.
 - They answer what Mia has said just before, take it up or want more of the same, without the name of another person.
-- They ask for what only Mia does here: play, change, stop or turn down music, look something up, tell a story. While music is playing, short words like "стоп", "дальше", "потише" are for her.
+- They ask for what only Mia does here: play, change, stop, turn down or turn up music, look something up, tell a story. While music is playing, short words like "стоп", "дальше", "тише", "потише", "громче", "погромче" are for her.
 - They end a sentence for Mia that they had not finished before.
 - Only one person is there with Mia: then questions, stories and remarks about their day are for her, also without her name.
 
@@ -33,6 +33,7 @@ After every speech you have exactly one of three thoughts and say nothing else:
 - A cough, a laugh, a sigh, a noise, "хм", "угу" out of nowhere."""
 
 YES, NO, MORE = "yes", "no", "more"
+_SUPERSEDED = "superseded"
 THOUGHTS = {"не законч": MORE, "мимо": NO, "к ми": YES}
 
 
@@ -88,11 +89,14 @@ class Attention:
             self._forget()
 
     async def begin(self, card: bytes) -> None:
-        if self._thought and not self._thought.done():
-            self._thought.set_result(None)  # it was interrupted and will not come any more
+        old = self._thought
         if self._session:
             self._thought, self._text, self._ended = asyncio.get_running_loop().create_future(), "", False
+            if old and not old.done():
+                old.set_result(_SUPERSEDED)  # superseded by a new turn: verdict() will follow the new thought
             await self._do("begin")
+        elif old and not old.done():
+            old.set_result(None)
         if self._session:
             await self._do("see", card)
 
@@ -107,18 +111,24 @@ class Attention:
 
     async def verdict(self) -> Optional[str]:
         """YES if the last speech was for Mia, NO, or MORE if it is not finished. None if nobody has listened."""
-        thought = self._thought
-        if not thought:
-            return None
-        try:
-            verdict = await asyncio.wait_for(asyncio.shield(thought), THOUGHT_SECONDS)
+        for _ in range(4):
+            thought = self._thought
+            if not thought:
+                return None
+            try:
+                verdict = await asyncio.wait_for(asyncio.shield(thought), THOUGHT_SECONDS)
+            except asyncio.TimeoutError:
+                self._silent += 1
+                if self._silent >= MAX_SILENT and self._session:
+                    logger.warning("The attention in a voice channel has no thoughts, opening a new one")
+                    session = self._session
+                    self._forget()
+                    await session.close()
+                return NO
+            if verdict == _SUPERSEDED:
+                if self._thought is not thought and self._thought is not None:
+                    continue
+                return NO
             self._silent = 0
             return verdict
-        except asyncio.TimeoutError:
-            self._silent += 1
-            if self._silent >= MAX_SILENT and self._session:
-                logger.warning("The attention in a voice channel has no thoughts, opening a new one")
-                session = self._session
-                self._forget()
-                await session.close()
-            return NO
+        return NO

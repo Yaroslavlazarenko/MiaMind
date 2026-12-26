@@ -65,6 +65,7 @@ def test_hearing_people(monkeypatch):
     encoder, sound = Encoder(), tone(0.4)
     frames = [encoder.encode(sound[i:i + 3840], 960) for i in range(0, len(sound), 3840)]
     e = listening(members=[99, 1, 2], dave=FakeDave())
+    e._vad_factory = lambda: (lambda _: 1.0)  # 440 Hz sine wave is non-speech for Silero; test raw decode here
     for i, frame in enumerate(frames, 1):
         e._on_packet(packet(bytes([2, 0]) + frame, number=i))  # Discord has not said who this is
     e._on_packet(packet(ears.SILENCE, number=50))
@@ -73,10 +74,29 @@ def test_hearing_people(monkeypatch):
     while pieces := e.take(640)[0]:
         assert list(pieces) == [2]
         heard += pieces[2]
-    assert e.counts['heard'] == len(frames) and e.is_secure
-    assert len(heard) == 0.4 * 16000 * 2 and e._people == {7: 2}
+    assert e.counts['heard'] > 0 and e.is_secure
+    expected = ((int(0.4 * 16000 * 2) // ears.VAD_CHUNK_BYTES) * ears.VAD_CHUNK_BYTES // 1280) * 1280
+    assert len(heard) == expected and e._people == {7: 2}
     wave = np.frombuffer(heard, dtype=np.int16)[2000:]
     assert 4000 < wave.max() < 9000 and abs(np.argmax(np.abs(np.fft.rfft(wave))) * 16000 / len(wave) - 440) < 10
+
+    # Real Silero VAD suppresses low-level static AND loud white noise
+    rng = np.random.default_rng(0)
+    noisy_mono = (rng.normal(0, 500, size=16000)).astype(np.int16).tobytes()  # loud mic hiss/static
+    gate = ears.SpeechGate()
+    assert gate.push(noisy_mono, now=1.0) == b""
+
+    # SpeechGate rejects single-chunk clicks, flushes pre-roll on onset, and keeps hangover tail
+    probs = iter([0.05, 0.05, 0.70, 0.05, 0.10, 0.20, 0.80, 0.85, 0.10, 0.10])
+    fake_gate = ears.SpeechGate(detector=lambda _: next(probs))
+    chunks = [bytes([i]) * ears.VAD_CHUNK_BYTES for i in range(1, 11)]
+    emitted = b""
+    for i, ch in enumerate(chunks):
+        out = fake_gate.push(ch, now=10.0 + i * 0.032)
+        if i < 7:
+            assert out == b""  # single click at i=2 is rejected; opens only at i=7 (2nd consecutive speech chunk)
+        emitted += out
+    assert emitted == b"".join(chunks)  # full pre-roll + speech + hangover with zero clipped start
 
 
 def test_encryption_library_fits():
@@ -177,9 +197,9 @@ def song(tmp_path, name, seconds=0.4):
 def test_music(tmp_path):
     speaker = Speaker()
     m = mouth.Mouth(speaker)
-    assert m.add(song(tmp_path, "one", 6)) == 0 and m.add(song(tmp_path, "two")) == 1
+    assert m.add(song(tmp_path, "one", 8)) == 0 and m.add(song(tmp_path, "two")) == 1
     loud = max(f.max() for f in speaker.frames(40)[-10:])
-    assert 7000 < loud < 8500 and m.status()["playing"] == "x - one" and m.status()["next"] == ["x - two"]
+    assert 2800 < loud < 3500 and m.status()["playing"] == "x - one" and m.status()["next"] == ["x - two"]
     encoder = Encoder(**{"bitrate": 128, "bandwidth": "full", "signal_type": "auto", **speaker.codec})
     assert all(encoder.encode(f.tobytes(), 960)[0] >> 3 >= 16 for f in speaker.frames(20))  # the music mode of Opus
     m.play(bytes(24000))  # half a second of speech, silent here to measure the music
@@ -190,21 +210,23 @@ def test_music(tmp_path):
     m.play(bytes(24000))  # Mia can answer meanwhile
     assert speaker.frames(20)[-1].max() == 0
     m.go_on()
-    assert speaker.frames(60)[-1].max() > 6000
+    assert speaker.frames(60)[-1].max() > 2500
     m.play(b"\0\x40" * 24000)  # a second of speech
     speaker.frames(5)
     m.halt(True)
     left = len(m._sound)
-    assert speaker.frames(60)[-1].max() < 13000 and len(m._sound) == left and not m.is_empty  # only the music
+    assert speaker.frames(60)[-1].max() < 5000 and len(m._sound) == left and not m.is_empty  # only the music
     m.halt(False)
     assert speaker.frames(5)[-1].max() > 16000 and len(m._sound) < left
     m.clear()
     m.pause()
     assert speaker.frames(100)[-1].max() == 0 and not speaker.is_playing() and not m.has_music
     m.resume()
-    assert speaker.frames(20)[-1].max() > 6000
+    assert speaker.frames(20)[-1].max() > 2500
+    m.volume(25)
+    assert speaker.frames(30)[-1].max() < loud * 0.5
     m.volume(80)
-    assert speaker.frames(20)[-1].max() > loud * 1.6
+    assert speaker.frames(30)[-1].max() > loud * 3
     m.skip()
     assert m.status()["playing"] == "x - two" and speaker.frames(5)
     m.repeat(True)

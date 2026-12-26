@@ -7,7 +7,7 @@ import logging
 import struct
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from typing import Any, Optional
 
 import discord
@@ -29,12 +29,86 @@ try:
 except ImportError:  # discord.py refuses to connect without it anyway
     davey = None
 
+try:
+    from pysilero_vad import SileroVoiceActivityDetector
+except ImportError:
+    SileroVoiceActivityDetector = None
+
 RATE = 16000
 OPUS = 120                      # the payload type of speech; the others are video
 SILENCE = b"\xf8\xff\xfe"       # sent at the end of speech, never encrypted end-to-end
 MAX_BUFFER = 2 * RATE * 2       # two seconds of 16-bit sound per person
 KEEPALIVE_SECONDS = 5
 LATE_SECONDS = 0.08             # packets come every 20 ms; after this pause somebody has stopped speaking
+VAD_CHUNK_BYTES = 1024          # 512 samples (32 ms) at 16 kHz mono, fixed by Silero VAD v5
+VAD_START = 0.45                # speech probability to open the gate
+VAD_KEEP = 0.30                 # hysteresis threshold so soft syllables stay open
+VAD_MIN_SPEECH_CHUNKS = 2       # 64 ms consecutive speech before opening: rejects single clicks/pops
+VAD_PREROLL_CHUNKS = 10         # ~320 ms before onset so first consonants/syllables are never clipped
+VAD_HANGOVER_CHUNKS = 10        # ~320 ms tail after speech so word endings and brief pauses stay intact
+VAD_RESET_SECONDS = 1.0         # silence gap after which RNN state and pre-roll are reset
+
+
+class SpeechGate:
+    """Per-speaker Silero VAD gate with pre-roll and hangover.
+
+    Rejects mic hiss, keyboard clicks, breathing and background noise without clipping word starts or endings.
+    """
+
+    def __init__(self, detector: Optional[Any] = None):
+        self._detector = detector if detector is not None else (SileroVoiceActivityDetector() if SileroVoiceActivityDetector else None)
+        self._pending = bytearray()
+        self._preroll: deque = deque(maxlen=VAD_PREROLL_CHUNKS)
+        self._active = False
+        self._speech_run = 0
+        self._hangover = 0
+        self._last_at = 0.0
+
+    def reset(self) -> None:
+        self._pending.clear()
+        self._preroll.clear()
+        self._active = False
+        self._speech_run = 0
+        self._hangover = 0
+        if self._detector is not None and hasattr(self._detector, "reset"):
+            self._detector.reset()
+
+    def push(self, pcm: bytes, now: Optional[float] = None) -> bytes:
+        """Feed 16 kHz mono 16-bit PCM. Returns speech PCM to forward (empty bytes if suppressed)."""
+        if self._detector is None:
+            return pcm
+        now = time.monotonic() if now is None else now
+        if self._last_at and now - self._last_at > VAD_RESET_SECONDS:
+            self.reset()
+        self._last_at = now
+        self._pending += pcm
+        out = bytearray()
+        while len(self._pending) >= VAD_CHUNK_BYTES:
+            chunk = bytes(self._pending[:VAD_CHUNK_BYTES])
+            del self._pending[:VAD_CHUNK_BYTES]
+            prob = float(self._detector(chunk))
+            if self._active:
+                out += chunk
+                if prob >= VAD_KEEP:
+                    self._hangover = VAD_HANGOVER_CHUNKS
+                elif self._hangover > 0:
+                    self._hangover -= 1
+                else:
+                    self._active = False
+                    self._speech_run = 0
+            else:
+                self._preroll.append(chunk)
+                if prob >= VAD_START:
+                    self._speech_run += 1
+                    if self._speech_run >= VAD_MIN_SPEECH_CHUNKS:
+                        self._active = True
+                        self._hangover = VAD_HANGOVER_CHUNKS
+                        for earlier in self._preroll:
+                            out += earlier
+                        self._preroll.clear()
+                else:
+                    self._speech_run = 0
+        return bytes(out)
 
 
 def to_mono_16k(pcm: bytes) -> np.ndarray:
@@ -71,6 +145,8 @@ class Ears(discord.VoiceClient):
         self._decoders: dict = {}
         self._sound: dict = defaultdict(bytearray)  # user id -> 16 kHz mono
         self._came_at: dict = {}  # user id -> time of the last packet
+        self._gates: dict = {}    # speaker -> SpeechGate
+        self._vad_factory: Optional[Any] = None
         self._reported: dict = {}
         self._pinged = 0.0
         self.counts: Counter = Counter()  # what became of the packets, for the log
@@ -92,6 +168,15 @@ class Ears(discord.VoiceClient):
     def listen(self) -> None:
         self._connection.add_socket_listener(self._on_packet)
 
+    def _gate(self, speaker: int) -> SpeechGate:
+        gates = self.__dict__.setdefault("_gates", {})
+        gate = gates.get(speaker)
+        if gate is None:
+            factory = self.__dict__.get("_vad_factory")
+            gate = SpeechGate(factory() if factory else None)
+            gates[speaker] = gate
+        return gate
+
     # --- in the thread of the connection ---
 
     def _on_packet(self, data: bytes) -> None:
@@ -106,11 +191,15 @@ class Ears(discord.VoiceClient):
                 self.counts["locked"] += 1
                 return
             decoder = self._decoders.get(ssrc) or self._decoders.setdefault(ssrc, Decoder())
-            sound = to_mono_16k(decoder.decode(opus, fec=False)).tobytes()
+            mono = to_mono_16k(decoder.decode(opus, fec=False))
+            speaker = user_id if user_id is not None else -ssrc
+            sound = self._gate(speaker).push(mono.tobytes())
+            if not sound:
+                self.counts["quiet"] += 1
+                return
             if not self.counts["heard"]:
                 logger.info("The first speech is heard")
             self.counts["heard"] += 1
-            speaker = user_id if user_id is not None else -ssrc
             with self._lock:
                 self._came_at[speaker] = time.monotonic()
                 buffer = self._sound[speaker]

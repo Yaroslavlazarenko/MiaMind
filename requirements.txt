@@ -16,3 +16,4 @@ websockets==17.4
 numpy>=2.0
 # YouTube changes often: this one stays free to update
 yt-dlp>=2026.12.12
+pysilero-vad>=3.4.0

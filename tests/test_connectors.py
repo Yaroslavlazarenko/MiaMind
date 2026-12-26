@@ -202,14 +202,18 @@ def test_music_aloud(monkeypatch):
     from connectors.music.aloud import Jukebox
 
     class Stage:
-        songs, done = [], []
+        songs, done, vol = [], [], 40
 
         def add(self, song, at_once):
             self.songs.append((song.title, at_once))
             return len(self.songs) - 1
 
+        def volume(self, percent):
+            self.vol = percent
+            self.done.append(("volume", percent))
+
         def status(self):
-            return {"playing": self.songs[0][0] if self.songs else None}
+            return {"playing": self.songs[0][0] if self.songs else None, "volume_percent": self.vol}
 
         def __getattr__(self, name):
             return lambda *args: self.done.append((name, *args)) or True
@@ -230,10 +234,12 @@ def test_music_aloud(monkeypatch):
         assert await jukebox.prompt(ctx) == ""
         stages.append(stage)
         assert (await call("play_music", query="a"))["status"] == "Playing now" and "before it: 1" in (await call("play_music", query="b", queue=True))["status"]
-        assert "error" in await call("play_music", query="nothing") and "Playing now: a" in await jukebox.prompt(ctx)
+        assert "error" in await call("play_music", query="nothing")
+        prompt = await jukebox.prompt(ctx)
+        assert "Playing now: a" in prompt and "Volume: 40%." in prompt
         first = asyncio.create_task(call("play_music", query="slow"))
         await asyncio.sleep(0.02)
-        await call("play_music", query="c")  # "no, I meant c"
+        assert (await call("play_music", query="c"))["volume_percent"] == 40  # "no, I meant c"
         assert "dropped" in (await first)["status"] and stage.songs[2:] == [("c", True)]
         await asyncio.gather(call("play_music", query="slow"), call("play_music", query="d", queue=True))
         assert stage.songs[3:] == [("slow", True), ("d", False)]  # in the order of the requests
@@ -242,5 +248,82 @@ def test_music_aloud(monkeypatch):
             await call("control_music", action=action)
         assert "error" in await call("control_music", action="volume") and "error" in await call("control_music", action="dance")
         await call("control_music", action="volume", volume=70)
-        assert stage.done == [("skip",), ("repeat", True), ("volume", 70)]
+        await call("control_music", action="quieter")
+        await call("control_music", action="louder")
+        assert stage.done == [("skip",), ("repeat", True), ("volume", 70), ("volume", 55), ("volume", 70)]
+        stage.vol = 10
+        await call("control_music", action="quieter")
+        assert stage.vol == 5
+        await call("control_music", action="louder")
+        assert stage.vol == 10
+    asyncio.run(scenario())
+
+
+def test_youtube_pick_best_entry_skips_reactions_and_news():
+    from connectors.music.youtube import pick_best_entry
+    entries = [
+        {"id": "react1", "duration": 553, "uploader": "НЮБЕРГ LIVE", "title": "NYBERG listens to 3 Days of Rain"},
+        {"id": "news1", "duration": 620, "uploader": "Новости дня", "title": "Три дня дождя: разбор и реакция"},
+        {"id": "song1", "duration": 243, "uploader": "Три дня дождя", "title": "Три дня дождя — За край (Премьера клипа)"},
+    ]
+    picked = pick_best_entry(entries, "Три дня дождя Выходной")
+    assert picked["id"] == "song1"
+
+
+def test_jukebox_light_picker_uses_context_and_retries():
+    from connectors.music.aloud import Jukebox, TrackPick
+
+    class Stage:
+        def __init__(self):
+            self.songs = []
+        def add(self, song, at_once):
+            self.songs.append((song.title, song.performer, at_once))
+            return 0
+        def status(self):
+            return {"playing": f"{self.songs[-1][1]} - {self.songs[-1][0]}" if self.songs else None, "volume_percent": 40}
+
+    class FakePickerLLM:
+        def __init__(self, answers):
+            self.answers = list(answers)
+            self.prompts = []
+        async def ask_json(self, schema, prompt, role="main", **kw):
+            self.prompts.append((role, prompt))
+            return self.answers.pop(0)
+
+    async def scenario():
+        stage, jukebox = Stage(), Jukebox()
+        searches, downloads = [], []
+        async def fake_search(query, limit=5):
+            searches.append(query)
+            if "Дерево" in query:
+                return [{"track_id": "yt_derevo", "title": "Кино — Дерево", "uploader": "Кино - Topic", "duration": "3:18"}]
+            return [
+                {"track_id": "yt_pod", "title": "NYBERG listens to 3 Days of Rain", "uploader": "НЮБЕРГ LIVE", "duration": "9:13"},
+                {"track_id": "yt_song", "title": "Три дня дождя — За край", "uploader": "Три дня дождя", "duration": "4:03"},
+            ]
+        async def fake_download(track_id=None, query=None, as_mp3=True, **kw):
+            downloads.append((track_id, query))
+            return (f"/tmp/{track_id}.m4a", f"Title-{track_id}", "Artist")
+        jukebox._service.search_music = fake_search
+        jukebox._service.download_track = fake_download
+        tools = {t.name: t for t in await jukebox.tools()}
+
+        # 1. Light picker skips reaction/podcast (#1) and picks real track (#2)
+        llm = FakePickerLLM([
+            TrackPick(choice=2, reason="real track, skip reaction"),
+            # 2. On "не то, про дерево", light picker rejects candidates (choice=0) and retries with better_query
+            TrackPick(choice=0, better_query="Кино Дерево", reason="wrong song, user asked about tree"),
+            TrackPick(choice=1, reason="exact match"),
+        ])
+        chat = SimpleNamespace(id="discord:1", history=[{"role": "user", "text": "[Олег]: 🎙 включи песню Цоя про дерево"}])
+        ctx = Context(db=None, llm=llm, chat=chat, client=SimpleNamespace(stage=lambda c: stage))
+
+        res1 = (await run_tool(tools, ctx, "play_music", {"query": "Три дня дождя Выходной"})).response
+        assert downloads[-1] == ("yt_song", "Три дня дождя Выходной")
+        assert llm.prompts[0][0] == "light" and "NYBERG" in llm.prompts[0][1]
+
+        res2 = (await run_tool(tools, ctx, "play_music", {"query": "Кино Группа крови"})).response
+        assert searches[-1] == "Кино Дерево"
+        assert downloads[-1] == ("yt_derevo", "Кино Дерево")
+        assert "Artist - Title-yt_song" in (await jukebox.prompt(ctx))
     asyncio.run(scenario())

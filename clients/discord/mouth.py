@@ -201,7 +201,7 @@ class Mouth(discord.AudioSource, Stage):
             self._waited = 0
             if not music:
                 return speech.ljust(FRAME, b"\0")
-            wanted = self._volume / 100 * (UNDER_SPEECH if speech else 1)
+            wanted = (self._volume / 100) ** 2 * (UNDER_SPEECH if speech else 1)
             self._gain += (wanted - self._gain) * FADE
             mixed = np.frombuffer(music.ljust(FRAME, b"\0"), dtype=np.int16) * self._gain
             if speech:

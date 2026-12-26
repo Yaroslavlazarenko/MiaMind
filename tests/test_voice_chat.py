@@ -231,10 +231,10 @@ def test_one_comment_and_no_cough(monkeypatch):
 
         session.marks.clear()
         player.is_empty = False
-        says(0.2)
+        says(0.4)
         await asyncio.sleep(0.05)
-        assert not session.marks  # a cough while she speaks
-        says(0.5)
+        assert not session.marks  # a cough or rustle while she speaks
+        says(0.6)
         await asyncio.sleep(0.05)
         assert session.marks[0] == "begin" and session.marks[-1] == "end"
         session.marks.clear()
@@ -321,11 +321,14 @@ def test_noise_does_not_swallow_the_rest(monkeypatch):
             await asyncio.sleep(0.03)
         await happens(Said("О, привет! "), Sound(b"1"))
         player.is_empty = False
-        await sounds(0.5)
-        assert not player.halted  # short: she simply goes on
-        await sounds(0.8)
+        await sounds(0.6)
+        assert not player.halted  # short noise: she simply goes on
+        await sounds(1.0)
         await happens(Said("Как дела?"), Sound(b"2"), Interrupted())
         assert player.halted == [True] and player.sound == b"12" and not player.cleared  # the rest is kept
+        # A spurious second reply to the noise after Interrupted must NOT glue onto the first answer
+        await happens(Said("Другое!"), Sound(b"X"))
+        assert player.sound == b"12"
         await asyncio.sleep(0.1)
         assert player.halted == [True, False] and not player.cleared
         await happens(TurnEnd())
@@ -333,13 +336,13 @@ def test_noise_does_not_swallow_the_rest(monkeypatch):
         await happens(Heard("расскажи"), Said("Жил-был"), Sound(b"3"))  # she answers
         await asyncio.sleep(0.05)
         cleared, player.halted = player.cleared, []
-        await sounds(0.4)
+        await sounds(0.6)
         await happens(Heard("стоп"), Sound(b"4"))
         assert player.cleared == cleared + 1 and not player.halted  # a short word stops her as soon as it is understood
         await asyncio.sleep(0.05)
         cleared = player.cleared
         await happens(Said("Ладно"), Sound(b"5"))
-        await sounds(0.8)
+        await sounds(1.0)
         await happens(Heard("нет, говори"))
         assert player.cleared == cleared + 1 and player.halted == [True]
         await asyncio.sleep(0.15)
@@ -348,7 +351,7 @@ def test_noise_does_not_swallow_the_rest(monkeypatch):
         monkeypatch.setattr(voice_chat, "STALE_SECONDS", 0)
         await happens(Said("Говорю"), Sound(b"6"))
         cleared = player.cleared
-        await sounds(0.8)
+        await sounds(1.0)
         await asyncio.sleep(0.15)
         assert player.cleared == cleared + 1  # after such a long noise nobody needs the rest
         task.cancel()
@@ -474,3 +477,80 @@ def test_words_belong_to_the_right_person():
     talk._turns, talk._heard = [Turn("Ян", 0.3, last=now - 60), Turn("Оля", 0.5, last=now)], []
     talk._words_of("да")  # an old noise takes nobody's words
     assert talk._heard == [["Оля", "да"]]
+
+
+@needs_mongo
+def test_streaming_heard_keeps_tool_call_and_superseded_attention(monkeypatch):
+    monkeypatch.setattr(voice_chat, "PAUSE_SECONDS", 0)
+    monkeypatch.setattr(attention, "THOUGHT_SECONDS", 0.3)
+
+    async def scenario(mia, client):
+        model, player, olya, yan = FakeModel(), FakePlayer(), Person("fake:1", "Оля"), Person("fake:2", "Ян")
+        client.stage = lambda cid: type("S", (), {"status": lambda self: {"playing": "Кино - Группа крови"}})()
+        talk = VoiceChat(mia, model, client, "fake:v", "x", player, lambda: [olya, yan])
+        task = asyncio.create_task(talk.run())
+        await asyncio.sleep(0.2)
+        (session,), (listener,) = model.sessions, model.listeners
+
+        # 1. Streaming Heard chunks for the SAME finished utterance must NOT reject a held ToolCall
+        listener.thought = ""  # delay verdict until after ToolCall + 2nd Heard chunk arrive
+        talk.hear(bytes(32000), olya)
+        talk.silence()
+        await asyncio.sleep(0.03)
+        # Main session receives card with the currently playing song
+        assert name_card("Оля", "", "", "Кино - Группа крови") in session.marks
+        session.coming.put_nowait(Heard("Мия, нарисуй "))
+        await asyncio.sleep(0.02)
+        session.coming.put_nowait(ToolCall("draw", {"what": "кота"}, "t1"))
+        await asyncio.sleep(0.02)
+        session.coming.put_nowait(Heard("кота пожалуйста"))
+        await asyncio.sleep(0.02)
+        listener.coming.put_nowait(Said("к Мие"))
+        await asyncio.sleep(0.1)
+        assert [i.prompt for i in client.outbox] == ["кота"]
+        assert session.results == [("draw", {"result": "ok"})]
+        session.coming.put_nowait(TurnEnd())
+        await asyncio.sleep(0.05)
+
+        # 2. When Attention.begin() supersedes an unfinished thought, verdict follows the newer turn instead of false YES
+        listener.thought = ""
+        talk.hear(bytes(32000), olya)
+        talk.silence()
+        await asyncio.sleep(0.03)
+        session.coming.put_nowait(Heard("эй"))
+        session.coming.put_nowait(Sound(b"BAD"))
+        await asyncio.sleep(0.02)
+        # Another speaker immediately starts, superseding Attention's previous Future
+        listener.thought = "мимо"
+        talk.hear(bytes(16000), yan)
+        talk.silence()
+        await asyncio.sleep(0.1)
+        assert b"BAD" not in player.sound
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    with_mia(scenario, connectors=[Things()])
+
+
+@needs_mongo
+def test_voice_remembers_earlier_epoch_summaries():
+    async def scenario(mia, client):
+        chat = await mia.open_chat("fake:ep", True, "Сервер / Общий")
+        long_summary = "[CONTEXT EPOCH 1] " + ("Олег рассказывал про пломбу у стоматолога и тигра в Rust. " * 10)
+        chat.history = [
+            {"role": "system", "text": long_summary, "is_epoch": True, "epoch_index": 1, "topics": ["Rust", "Dentist"]},
+            *[{"role": "user", "text": f"[Ян]: 🎙 реплика {i}", "timestamp": "2026-12-25 22:00"} for i in range(40)],
+        ]
+        await mia.db.groups.update_one({"telegram_chat_id": "fake:ep"}, {"$set": {"history": chat.history}})
+        model = FakeModel()
+        talk = VoiceChat(mia, model, client, "fake:ep", "Сервер / Общий", FakePlayer(), list)
+        task = asyncio.create_task(talk.run())
+        await asyncio.sleep(0.2)
+        assert long_summary.strip() in model.systems[0]  # full untruncated epoch even with 40 messages after it
+        # Even after 35 new lines in this call, reconnect STILL keeps the epoch summaries
+        talk._lines = [f"[Ян]: новая {i}" for i in range(35)]
+        model.sessions[0].coming.put_nowait(RuntimeError("reconnect"))
+        await asyncio.sleep(2.3)
+        assert len(model.sessions) == 2 and long_summary.strip() in model.systems[1]
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    with_mia(scenario)

@@ -1,9 +1,62 @@
 import os
+import re
 import logging
 import asyncio
 import time
 from typing import Optional, List, Dict, Any, Tuple
 import yt_dlp
+
+_NON_MUSIC_RE = re.compile(
+    r"(?:реакци\w*|разбор\w*|слушает|listens?\s+to|react(?:s|ion)?|интервью|interview|"
+    r"подкаст\w*|podcast|новост\w*|news|обзор\w*|review|стрим\w*|\bstream\b|выход на сцену|"
+    r"выпуск\w*|\bшоу\b|эфир\w*|аудиокниг\w*|audiobook|episode)",
+    re.IGNORECASE,
+)
+_MUSIC_HINT_RE = re.compile(
+    r"(?:official\s+(?:audio|video|music)|премьера\s+клипа|lyric|audio|клип)",
+    re.IGNORECASE,
+)
+_LONG_OK_RE = re.compile(r"(?:микс|\bmix\b|альбом|album|концерт|concert|час|hour|\bset\b|\bсет\b)", re.IGNORECASE)
+MAX_SONG_SECONDS = 600  # 10 min cap for normal song requests so podcasts/streams do not slip through
+
+
+def pick_best_entry(
+    entries: List[Dict[str, Any]],
+    query: str,
+    max_seconds: int = 7200,
+    exclude_ids: Optional[set] = None,
+) -> Optional[Dict[str, Any]]:
+    """Prefer real songs over streamer reactions, news, podcasts, and long live talks."""
+    words = [w for w in re.findall(r"[\wа-яё]{3,}", (query or "").lower())]
+    limit_sec = max_seconds if _LONG_OK_RE.search(query or "") else min(max_seconds, MAX_SONG_SECONDS)
+    excluded = exclude_ids or set()
+    best, best_score = None, -1e9
+    for idx, e in enumerate(entries or []):
+        if not e or not e.get("id") or e.get("is_live"):
+            continue
+        if e["id"] in excluded:
+            continue
+        dur = e.get("duration") or 0
+        if (0 < dur <= 45) or dur > limit_sec:
+            continue
+        title = str(e.get("title") or "")
+        uploader = str(e.get("uploader") or e.get("channel") or "")
+        hay = f"{uploader} {title}".lower()
+        score = -idx * 0.1
+        score += sum(2.0 for w in words if w in hay)
+        if uploader.endswith(" - Topic"):
+            score += 3.0
+        if _MUSIC_HINT_RE.search(title):
+            score += 2.0
+        if 60 <= dur <= 420:
+            score += 2.0
+        elif dur > 480:
+            score -= 3.0
+        if _NON_MUSIC_RE.search(title) or _NON_MUSIC_RE.search(uploader):
+            score -= 8.0
+        if score > best_score:
+            best, best_score = e, score
+    return best
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +106,7 @@ class MusicService:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
                 for e in res.get("entries", []):
-                    if not e or not e.get("id"):
+                    if not e or not e.get("id") or e.get("is_live"):
                         continue
                     dur = e.get("duration") or 0
                     if 0 < dur <= 45:
@@ -95,10 +148,10 @@ class MusicService:
         return tracks
 
     async def download_track(self, track_id: Optional[str] = None, query: Optional[str] = None,
-                             as_mp3: bool = True) -> Tuple[Optional[str], str, str]:
+                             as_mp3: bool = True, exclude_ids: Optional[set] = None) -> Tuple[Optional[str], str, str]:
         """(path, title, performer). Without `as_mp3` the file stays as it comes, which is some seconds faster."""
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._download_sync, track_id, query, as_mp3)
+        return await loop.run_in_executor(None, self._download_sync, track_id, query, as_mp3, exclude_ids)
 
     def _forget_old_files(self) -> None:
         for file in os.scandir(self.CACHE_DIR):
@@ -108,7 +161,7 @@ class MusicService:
             except OSError:
                 pass
 
-    def _download_sync(self, track_id: Optional[str] = None, query: Optional[str] = None, as_mp3: bool = True) -> Tuple[Optional[str], str, str]:
+    def _download_sync(self, track_id: Optional[str] = None, query: Optional[str] = None, as_mp3: bool = True, exclude_ids: Optional[set] = None) -> Tuple[Optional[str], str, str]:
         os.makedirs(self.CACHE_DIR, exist_ok=True)
         self._forget_old_files()
         outtmpl = os.path.join(self.CACHE_DIR, "%(id)s.%(ext)s")
@@ -140,6 +193,17 @@ class MusicService:
                 targets.append(f"https://api.soundcloud.com/tracks/{tid}")
 
         if query:
+            try:
+                flat_opts = self._get_base_ydl_opts()
+                flat_opts.update({"extract_flat": True, "skip_download": True})
+                n_search = 8 if exclude_ids else 5
+                with yt_dlp.YoutubeDL(flat_opts) as flat_ydl:
+                    res = flat_ydl.extract_info(f"ytsearch{n_search}:{query}", download=False)
+                picked = pick_best_entry(res.get("entries") or [], query, self.MAX_SECONDS, exclude_ids=exclude_ids)
+                if picked and picked.get("id"):
+                    targets.append(f"https://www.youtube.com/watch?v={picked['id']}")
+            except Exception as search_err:
+                logger.debug(f"Flat YouTube search failed for '{query}': {search_err}")
             targets.append(f"ytsearch1:{query}")
             targets.append(f"scsearch5:{query}")
 

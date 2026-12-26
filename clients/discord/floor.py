@@ -4,8 +4,8 @@ from typing import Any, Callable, Optional
 from clients.discord.ears import RATE
 from core.tools import Person
 
-TAIL_SECONDS = 1.0    # silence after speech before it counts as finished; shorter pauses belong to the phrase
-LONG_TAIL_SECONDS = 1.4  # the same for somebody who has been talking for longer: people think in between
+TAIL_SECONDS = 0.85    # silence after speech before it counts as finished; shorter pauses belong to the phrase
+LONG_TAIL_SECONDS = 1.3  # the same for somebody who has been talking for longer: people think in between
 LONG_SECONDS = 4      # what longer means
 SWITCH_SECONDS = 0.4  # of silence, then somebody who has spoken at the same time gets the word
 LONGEST_SECONDS = 15  # then the others get the word without a pause
