@@ -6,6 +6,7 @@
 
 **A self-hosted AI companion for Telegram and Discord with real-time voice channels, Silero VAD, long-term memory, a personal diary, music jukebox, and MCP tools.**
 
+[![CI](https://github.com/Yaroslavlazarenko/MiaMind/actions/workflows/ci.yml/badge.svg)](https://github.com/Yaroslavlazarenko/MiaMind/actions/workflows/ci.yml)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
 [![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
