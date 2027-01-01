@@ -109,7 +109,7 @@ def test_all_tools_are_described_and_names_differ():
     made = connectors.create(connectors.Services(config, None, llm, None, None, Gatekeeper(llm, Toolbox([])), None))
     assert [c.name for c in made] == list(connectors.FACTORIES)
     tools = [t for c in made if c.name != "mcp" for t in asyncio.run(c.tools())]
-    assert len({t.name for t in tools}) == len(tools) == 33 and all(len(t.spec.description) > 40 for t in tools)
+    assert len({t.name for t in tools}) == len(tools) == 37 and all(len(t.spec.description) > 40 for t in tools)
     assert {t.name for t in tools if t.read_only} == {"search_history", "get_history_by_date"}
 
 
@@ -270,8 +270,11 @@ def test_youtube_pick_best_entry_skips_reactions_and_news():
     assert picked["id"] == "song1"
 
 
-def test_jukebox_light_picker_uses_context_and_retries():
-    from connectors.music.aloud import Jukebox, TrackPick
+def test_jukebox_hybrid_picker_parallel_search_and_retries():
+    from connectors.music.aloud import Jukebox, MAX_PICK_ATTEMPTS, PICK_TIMEOUT_SECONDS, TrackPick
+
+    assert MAX_PICK_ATTEMPTS == 2
+    assert PICK_TIMEOUT_SECONDS <= 15
 
     class Stage:
         def __init__(self):
@@ -294,7 +297,14 @@ def test_jukebox_light_picker_uses_context_and_retries():
         stage, jukebox = Stage(), Jukebox()
         searches, downloads = [], []
         async def fake_search(query, limit=5):
-            searches.append(query)
+            searches.append((query, limit))
+            if query.endswith("official audio"):
+                if "Дерево" in query:
+                    return [{"track_id": "yt_derevo", "title": "Кино — Дерево", "uploader": "Кино - Topic", "duration": "3:18"}]
+                return [
+                    {"track_id": "yt_pod", "title": "NYBERG listens to 3 Days of Rain", "uploader": "НЮБЕРГ LIVE", "duration": "9:13"},
+                    {"track_id": "yt_official", "title": "Три дня дождя — За край (Official Audio)", "uploader": "Три дня дождя", "duration": "4:03"},
+                ]
             if "Дерево" in query:
                 return [{"track_id": "yt_derevo", "title": "Кино — Дерево", "uploader": "Кино - Topic", "duration": "3:18"}]
             return [
@@ -308,22 +318,272 @@ def test_jukebox_light_picker_uses_context_and_retries():
         jukebox._service.download_track = fake_download
         tools = {t.name: t for t in await jukebox.tools()}
 
-        # 1. Light picker skips reaction/podcast (#1) and picks real track (#2)
+        # 1. Parallel search merges & deduplicates; LIGHT picker accepts high-confidence match including official audio
         llm = FakePickerLLM([
-            TrackPick(choice=2, reason="real track, skip reaction"),
-            # 2. On "не то, про дерево", light picker rejects candidates (choice=0) and retries with better_query
-            TrackPick(choice=0, better_query="Кино Дерево", reason="wrong song, user asked about tree"),
-            TrackPick(choice=1, reason="exact match"),
+            TrackPick(choice=3, confidence="high", reason="official studio audio"),
+            # 2. On "не то, про дерево", LIGHT returns choice=0 -> retries once with MAIN
+            TrackPick(choice=0, better_query="Кино Дерево", confidence="high", reason="wrong song, user asked about tree"),
+            TrackPick(choice=1, confidence="high", reason="exact match"),
+            # 3. Exhausting MAX_PICK_ATTEMPTS=2 with choice=0 does NOT blindly download YouTube #1
+            TrackPick(choice=0, better_query="Маша и Медведь Песенка про пчел", confidence="high", reason="only parody"),
+            TrackPick(choice=0, better_query="Маша и Медведь Кто пчёлок уважает оригинал", confidence="high", reason="still no original"),
+            # 4. Low confidence on LIGHT escalates to MAIN on the same attempt
+            TrackPick(choice=1, confidence="low", reason="unsure"),
+            TrackPick(choice=2, confidence="high", reason="confirmed by main"),
         ])
         chat = SimpleNamespace(id="discord:1", history=[{"role": "user", "text": "[Олег]: 🎙 включи песню Цоя про дерево"}])
         ctx = Context(db=None, llm=llm, chat=chat, client=SimpleNamespace(stage=lambda c: stage))
 
-        res1 = (await run_tool(tools, ctx, "play_music", {"query": "Три дня дождя Выходной"})).response
-        assert downloads[-1] == ("yt_song", "Три дня дождя Выходной")
+        (await run_tool(tools, ctx, "play_music", {"query": "Три дня дождя Выходной"})).response
+        assert searches[:2] == [
+            ("Три дня дождя Выходной", 8),
+            ("Три дня дождя Выходной official audio", 6),
+        ]
+        # yt_pod is deduplicated, yt_song stays #2, yt_official is appended as #3
+        assert downloads[-1] == ("yt_official", "Три дня дождя Выходной")
         assert llm.prompts[0][0] == "light" and "NYBERG" in llm.prompts[0][1]
+        assert llm.prompts[0][1].count("[yt_pod]") == 1
 
-        res2 = (await run_tool(tools, ctx, "play_music", {"query": "Кино Группа крови"})).response
-        assert searches[-1] == "Кино Дерево"
+        (await run_tool(tools, ctx, "play_music", {"query": "Кино Группа крови"})).response
+        assert searches[-2:] == [("Кино Дерево", 8), ("Кино Дерево official audio", 6)]
+        assert llm.prompts[-1][0] == "main"
+        assert "Already tried queries: Кино Группа крови, Кино Дерево" in llm.prompts[-1][1]
         assert downloads[-1] == ("yt_derevo", "Кино Дерево")
-        assert "Artist - Title-yt_song" in (await jukebox.prompt(ctx))
+        assert "Artist - Title-yt_official" in (await jukebox.prompt(ctx))
+
+        searches_before = len(searches)
+        downloads_before = len(downloads)
+        res3 = (await run_tool(tools, ctx, "play_music", {"query": "Маша и Медведь Кто пчёлок уважает"})).response
+        assert "error" in res3 and "still no original" in res3["error"]
+        assert len(downloads) == downloads_before
+        # Exactly 2 attempts (4 search calls: base + official audio each)
+        assert [q for q, _ in searches[searches_before:]] == [
+            "Маша и Медведь Кто пчёлок уважает",
+            "Маша и Медведь Кто пчёлок уважает official audio",
+            "Маша и Медведь Песенка про пчел",
+            "Маша и Медведь Песенка про пчел official audio",
+        ]
+
+        # Low confidence from LIGHT triggers MAIN escalation without extra search
+        searches_before = len(searches)
+        prompts_before = len(llm.prompts)
+        (await run_tool(tools, ctx, "play_music", {"query": "Три дня дождя За край"})).response
+        assert len(searches) == searches_before + 2
+        assert [r for r, _ in llm.prompts[prompts_before:]] == ["light", "main"]
+        assert downloads[-1] == ("yt_song", "Три дня дождя За край")
     asyncio.run(scenario())
+
+
+def test_jukebox_blocks_repeats_and_diversifies_unrequested_cliches():
+    from connectors.music.aloud import Jukebox, TrackPick, TrackSuggestion
+
+    class Stage:
+        def __init__(self):
+            self.songs = []
+        def add(self, song, at_once):
+            self.songs.append((song.performer, song.title))
+            return 0
+        def status(self):
+            return {"playing": f"{self.songs[-1][0]} - {self.songs[-1][1]}" if self.songs else None, "volume_percent": 30}
+
+    class FakeDiversifyLLM:
+        def __init__(self):
+            self.calls = []
+        async def ask_json(self, schema, prompt, role="main", **kw):
+            self.calls.append((schema.__name__, role, prompt))
+            if schema is TrackSuggestion:
+                return TrackSuggestion(suggestions=["Земфира - Искала", "Кино - Спокойная ночь", "Сплин - Выхода нет"])
+            return TrackPick(choice=1, confidence="high", reason="matched fresh song")
+
+    class FakeMusicDB:
+        def __init__(self):
+            self.rows = [
+                {"track_id": "yt_djo1", "performer": "Djo", "title": "End Of Beginning", "query": "Djo End of Beginning"}
+            ]
+        async def get_recent_music(self, chat_id, limit=20):
+            return list(self.rows[-limit:])
+        async def record_played_music(self, chat_id, track_id, title, performer="", query="", max_entries=30):
+            self.rows.append({"track_id": track_id, "performer": performer, "title": title, "query": query})
+
+    async def scenario():
+        stage, jukebox, db = Stage(), Jukebox(), FakeMusicDB()
+        searches, downloads = [], []
+
+        async def fake_search(query, limit=5):
+            searches.append(query)
+            if "Djo" in query:
+                return [
+                    {"track_id": "yt_djo1", "title": "Djo - End Of Beginning (Official Audio)", "uploader": "Djo", "duration": "2:39"},
+                    {"track_id": "yt_djo2", "title": "Djo - End of Beginning (Official Visualiser)", "uploader": "Djo", "duration": "2:39"},
+                ]
+            return [{"track_id": "yt_fresh1", "title": f"{query} (Official Audio)", "uploader": "Fresh", "duration": "3:30"}]
+
+        async def fake_download(track_id=None, query=None, as_mp3=True, **kw):
+            downloads.append((track_id, query))
+            if track_id == "yt_djo1":
+                return ("/tmp/yt_djo1.m4a", "End Of Beginning", "Djo")
+            return (f"/tmp/{track_id}.m4a", query.split(" - ", 1)[-1], query.split(" - ", 1)[0])
+
+        jukebox._service.search_music = fake_search
+        jukebox._service.download_track = fake_download
+        tools = {t.name: t for t in await jukebox.tools()}
+        llm = FakeDiversifyLLM()
+
+        # 1. Hydrates DB history on prompt() so restarts do not forget previous tracks
+        chat = SimpleNamespace(id="discord:1", history=[{"role": "user", "text": "[Олег]: 🎙 включи какую-нибудь русскую песню"}])
+        ctx = Context(db=db, llm=llm, chat=chat, client=SimpleNamespace(stage=lambda c: stage))
+        prompt = await jukebox.prompt(ctx)
+        assert "Djo - End Of Beginning" in prompt
+
+        # 2. Unrequested cliché query ("Miyagi Эндшпиль Minor") is automatically diversified BEFORE YouTube search
+        res = (await run_tool(tools, ctx, "play_music", {"query": "Miyagi Эндшпиль Minor"})).response
+        assert res["status"] == "Playing now"
+        assert all("Miyagi" not in q for q in searches)
+        assert downloads[-1][0] == "yt_fresh1"
+        assert len(db.rows) == 2
+
+        # 3. Attempting to replay already-played "Djo End Of Beginning" without user asking for it is diversified too
+        searches_before = len(searches)
+        res2 = (await run_tool(tools, ctx, "play_music", {"query": "Djo End Of Beginning"})).response
+        assert res2["status"] == "Playing now"
+        assert all("Djo" not in q for q in searches[searches_before:])
+
+        # 4. Explicit request by user ("включи Joe is OSD") IS allowed (not blocked by anti-cliché)
+        chat.history = [{"role": "user", "text": "[Олег]: 🎙 включи ещё раз Joe is OSD"}]
+        searches_before = len(searches)
+        res3 = (await run_tool(tools, ctx, "play_music", {"query": "Djo End Of Beginning"})).response
+        assert res3["status"] == "Playing now"
+        assert any("Djo End Of Beginning" in q for q in searches[searches_before:])
+
+        # 5. Song mentioned 4+ user turns ago with STT spelling is still recognized as user-named (not swapped for random track)
+        db.rows.append({"track_id": "yt_vyzee", "performer": "FLYME", "title": "Sophie, AI Voice - VYZEE", "query": "VYZEE"})
+        jukebox._loaded_db.discard("discord:1")
+        chat.history = [
+            {"role": "user", "text": "[Олег]: 🎙 там название Vizi, Sofia AI Voice"},
+            {"role": "user", "text": "[Олег]: 🎙 так и запишу"},
+            {"role": "user", "text": "[Олег]: 🎙 а она всегда так?"},
+            {"role": "user", "text": "[Олег]: 🎙 Мия"},
+        ]
+        searches_before = len(searches)
+        res4 = (await run_tool(tools, ctx, "play_music", {"query": "FLYME - Sophie, AI Voice - VYZEE"})).response
+        assert res4["status"] == "Playing now"
+        assert any("VYZEE" in q for q in searches[searches_before:])
+
+        # 6. Referring to a previously requested track ("эту песню, которую я попросил") is NOT hijacked
+        chat.history = [{"role": "user", "text": "[Олег]: 🎙 включи вот эту песню, которую я попросил тебя"}]
+        searches_before = len(searches)
+        res4b = (await run_tool(tools, ctx, "play_music", {"query": "FLYME - Sophie, AI Voice - VYZEE"})).response
+        assert res4b["status"] == "Playing now"
+        assert any("VYZEE" in q for q in searches[searches_before:])
+
+        # 7. Picker timeout (returns None / TimeoutError) falls back to top YouTube candidate instead of failing
+        async def timeout_ask_json(schema, prompt, role="main", **kw):
+            raise asyncio.TimeoutError()
+        llm.ask_json = timeout_ask_json
+        chat.history = [{"role": "user", "text": "[Олег]: 🎙 включи Слот Династия"}]
+        res5 = (await run_tool(tools, ctx, "play_music", {"query": "Слот Династия"})).response
+        assert res5["status"] == "Playing now"
+
+    asyncio.run(scenario())
+
+
+@needs_mongo
+def test_jukebox_persists_and_uses_channel_music_taste():
+    from connectors.music.aloud import Jukebox, MUSIC_TASTE_TOPIC, TasteUpdate, TrackPick, TrackSuggestion
+    from connectors.memory import Memory
+
+    class Stage:
+        def __init__(self):
+            self.playing = None
+            self.songs = []
+        def add(self, song, at_once):
+            self.songs.append((song.performer, song.title))
+            self.playing = f"{song.performer} - {song.title}"
+            return 0
+        def stop(self):
+            self.playing = None
+            return True
+        def status(self):
+            return {"playing": self.playing, "volume_percent": 30}
+
+    class FakeTasteLLM:
+        def __init__(self):
+            self.calls = []
+        async def ask_json(self, schema, prompt, role="main", **kw):
+            self.calls.append((schema.__name__, prompt))
+            if schema is TasteUpdate:
+                if "Stopped" in prompt or "не слушаем" in prompt:
+                    return TasteUpdate(
+                        should_update=True,
+                        notes="Нравится: русский рок, пост-панк | Не заходит: кальян-рэп | Вайб: живой и бодрый",
+                    )
+                return TasteUpdate(
+                    should_update=True,
+                    notes="Нравится: русский рок, пост-панк | Вайб: атмосферный",
+                )
+            if schema is TrackSuggestion:
+                return TrackSuggestion(suggestions=["Би-2 - Полковнику никто не пишет"])
+            return TrackPick(choice=1, confidence="high", reason="ok")
+
+    async def scenario(mia, client):
+        await mia.db.auto_memory.delete_many({})
+        await mia.db.music_history.delete_many({})
+        stage, jukebox = Stage(), Jukebox()
+
+        async def fake_search(query, limit=5):
+            return [{"track_id": "yt_1", "title": query, "uploader": "Band", "duration": "3:20"}]
+        async def fake_download(track_id=None, query=None, as_mp3=True, **kw):
+            return (f"/tmp/{track_id}.m4a", query, "Band")
+        jukebox._service.search_music = fake_search
+        jukebox._service.download_track = fake_download
+        tools = {t.name: t for t in await jukebox.tools()}
+
+        chat = await mia.open_chat("fake:voice1", True, "Сервер / Основной")
+        chat.history = [{"role": "user", "text": "[Олег]: 🎙 включи что-то в стиле русского рока и пост-панка, нам такое заходит"}]
+        llm = FakeTasteLLM()
+        ctx = Context(db=mia.db, llm=llm, chat=chat, client=SimpleNamespace(stage=lambda c: stage))
+
+        # 1. play_music schedules taste update and saves to auto_memory
+        res = (await run_tool(tools, ctx, "play_music", {"query": "Агата Кристи Опиум"})).response
+        assert res["status"] == "Playing now"
+        await asyncio.gather(*list(jukebox._taste_tasks), return_exceptions=True)
+
+        saved = await mia.db.recall_auto_memory("fake:voice1", MUSIC_TASTE_TOPIC)
+        assert saved and "русский рок" in saved["content"]
+
+        # 2. stopping a track after negative feedback updates the dislike in channel taste notes
+        chat.history.append({"role": "user", "text": "[Олег]: 🎙 выключи это, кальян-рэп мы вообще не слушаем"})
+        res_stop = (await run_tool(tools, ctx, "control_music", {"action": "stop"})).response
+        assert res_stop["playing"] is None
+        await asyncio.gather(*list(jukebox._taste_tasks), return_exceptions=True)
+
+        saved2 = await mia.db.recall_auto_memory("fake:voice1", MUSIC_TASTE_TOPIC)
+        assert saved2 and "кальян-рэп" in saved2["content"]
+
+        # 3. Fresh Jukebox (simulating restart) + linked text chat via Memory.prompt both read persisted taste notes
+        fresh = Jukebox()
+        fresh_ctx = Context(db=mia.db, llm=llm, chat=chat, client=SimpleNamespace(stage=lambda c: stage))
+        jprompt = await fresh.prompt(fresh_ctx)
+        assert "Channel music taste notes (remembered):" in jprompt and "кальян-рэп" in jprompt
+
+        text_chat = await mia.open_chat("fake:text1", True, "Сервер / Текст")
+        nearby_client = SimpleNamespace(
+            stage=lambda c: stage,
+            nearby=lambda cid: {"fake:voice1": "Сервер / Основной"} if cid == "fake:text1" else {},
+        )
+        mem_ctx = Context(db=mia.db, llm=llm, chat=text_chat, client=nearby_client)
+        mprompt = await Memory(mia.gatekeeper).prompt(mem_ctx)
+        assert MUSIC_TASTE_TOPIC in mprompt and "русский рок" in mprompt
+
+        # 4. _diversify_query receives the persisted channel taste notes
+        chat.history = [{"role": "user", "text": "[Олег]: 🎙 поставь что-нибудь годное"}]
+        fresh._service.search_music = fake_search
+        fresh._service.download_track = fake_download
+        fresh_tools = {t.name: t for t in await fresh.tools()}
+        await run_tool(fresh_tools, fresh_ctx, "play_music", {"query": "какая-нибудь музыка"})
+        suggest_prompts = [p for name, p in llm.calls if name == "TrackSuggestion"]
+        assert suggest_prompts and "кальян-рэп" in suggest_prompts[-1]
+
+    with_mia(scenario)
+
+

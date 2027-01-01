@@ -1,5 +1,6 @@
 """Everything that is heard from Mia in a voice channel: her speech and music."""
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 FRAME = discord.opus.Encoder.FRAME_SIZE  # 20 ms, 48 kHz stereo
 MAX_QUEUE = 50
-VOLUME = 40        # percent; songs are mastered much louder than a voice
+VOLUME = 25        # percent; songs are mastered much louder than a voice
 UNDER_SPEECH = 0.3  # what is left of the music while Mia speaks
 # With error correction, which discord.py switches on by itself, Opus treats everything as speech and spoils music
 CODEC = {"application": "audio", "fec": False, "expected_packet_loss": 0.01}
@@ -48,6 +49,8 @@ class Mouth(discord.AudioSource, Stage):
         self._source: Any = None      # the opened first song
         self._paused = self._repeat = self._closed = False
         self._volume, self._gain = VOLUME, 0.0
+        self._offset_seconds = 0.0
+        self._frames_played = 0
         self.held = False        # the music waits because Mia has not understood somebody
         self.listen_from = 0.0   # not before this time: it did not help the last time
 
@@ -145,6 +148,64 @@ class Mouth(discord.AudioSource, Stage):
         return {"playing": songs[0] if songs else None, "paused": self._paused, "repeat": self._repeat,
                 "volume_percent": self._volume, "next": songs[1:]}
 
+    def snapshot(self) -> Optional[dict]:
+        """Serializable playback state so music can resume after a rejoin or channel switch."""
+        with self._lock:
+            if not self._songs:
+                return None
+            songs = [
+                {
+                    "title": s.title,
+                    "performer": s.performer,
+                    "path": s.path,
+                    "url": s.url,
+                    "caption": s.caption,
+                    "generated": s.generated,
+                }
+                for s in self._songs
+            ]
+            offset = round(self._offset_seconds + self._frames_played * 0.02, 2)
+            return {
+                "songs": songs,
+                "offset": offset,
+                "paused": self._paused,
+                "repeat": self._repeat,
+                "volume": self._volume,
+            }
+
+    def restore(self, state: Optional[dict], *, start: bool = True) -> bool:
+        """Restore playback state into an empty Mouth. Returns True if at least one track was restored."""
+        if not state or not state.get("songs"):
+            return False
+        with self._lock:
+            if self._closed or self._songs:
+                return False
+            kept_first = False
+            for idx, item in enumerate(state["songs"]):
+                path = item.get("path") or ""
+                if not path or not os.path.exists(path):
+                    continue
+                self._songs.append(Audio(
+                    title=item.get("title") or "",
+                    performer=item.get("performer") or "",
+                    path=path,
+                    url=item.get("url") or "",
+                    caption=item.get("caption") or "",
+                    generated=bool(item.get("generated")),
+                ))
+                if idx == 0:
+                    kept_first = True
+            if not self._songs:
+                return False
+            self._volume = max(1, min(100, int(state.get("volume", VOLUME))))
+            self._paused = bool(state.get("paused", False))
+            self._repeat = bool(state.get("repeat", False))
+            self._offset_seconds = max(0.0, float(state.get("offset", 0.0) or 0.0)) if kept_first else 0.0
+            self._frames_played = 0
+        if start:
+            self._start()
+        return True
+
     def close(self) -> None:
         """Mia leaves the channel."""
         self._closed = True
@@ -153,6 +214,8 @@ class Mouth(discord.AudioSource, Stage):
 
     def _close_song(self) -> None:
         source, self._source, self._gain = self._source, None, 0.0
+        self._offset_seconds = 0.0
+        self._frames_played = 0
         if source:
             source.cleanup()
 
@@ -163,8 +226,10 @@ class Mouth(discord.AudioSource, Stage):
             opened = self._source is None
             try:
                 if opened:
-                    self._source = discord.FFmpegPCMAudio(song.path, options="-vn -loglevel error")
+                    before = f"-ss {self._offset_seconds:.2f}" if self._offset_seconds >= 1.0 else None
+                    self._source = discord.FFmpegPCMAudio(song.path, before_options=before, options="-vn -loglevel error")
                 if frame := self._source.read():
+                    self._frames_played += 1
                     return frame
             except Exception as e:
                 logger.error(f"Could not play {song.title}: {e!r}")
@@ -201,7 +266,7 @@ class Mouth(discord.AudioSource, Stage):
             self._waited = 0
             if not music:
                 return speech.ljust(FRAME, b"\0")
-            wanted = (self._volume / 100) ** 2 * (UNDER_SPEECH if speech else 1)
+            wanted = (self._volume / 100) * (UNDER_SPEECH if speech else 1)
             self._gain += (wanted - self._gain) * FADE
             mixed = np.frombuffer(music.ljust(FRAME, b"\0"), dtype=np.int16) * self._gain
             if speech:

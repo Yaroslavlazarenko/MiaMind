@@ -29,16 +29,62 @@ class History(Connector):
     name = "history"
 
     async def prompt(self, ctx: Context) -> str:
-        """What was said lately in the chats that belong to this one."""
+        """What was said in the chats that belong to this one (epochs + live window, same as this chat)."""
         names = ctx.nearby
-        found = names and await ctx.db.messages.find({
-            "chat_id": {"$in": list(names)}, "date": {"$gt": datetime.utcnow() - timedelta(days=2)}}).sort("date", -1).to_list(NEARBY_MESSAGES)
-        if not found:
+        if not names:
             return ""
-        lines = "\n".join(f"[{names[m['chat_id']]}] [{clock.stamp(m.get('date'))}] {'You' if m.get('role') == 'model' else 'Person'}: "
-                          f"{(m.get('text') or '')[:300]}" for m in reversed(found))
+        ids = list(names)
+        sections: list[str] = []
+        loaded_ids: set = set()
+
+        for coll, id_field in ((getattr(ctx.db, "groups", None), "telegram_chat_id"),
+                               (getattr(ctx.db, "users", None), "telegram_id")):
+            if coll is None:
+                continue
+            docs = await coll.find({id_field: {"$in": ids}}, {id_field: 1, "history": 1}).to_list(len(ids))
+            for doc in docs:
+                cid = doc.get(id_field)
+                history = doc.get("history") or []
+                if cid not in names or not history:
+                    continue
+                loaded_ids.add(cid)
+                label = names[cid]
+                chat_lines: list[str] = []
+                for entry in history:
+                    if entry.get("pending"):
+                        continue
+                    text = (entry.get("text") or "").strip()
+                    if not text:
+                        continue
+                    if entry.get("is_epoch"):
+                        topics = ", ".join(entry.get("topics") or []) or "general"
+                        idx = entry.get("epoch_index", "?")
+                        chat_lines.append(f"[{label}] [EPOCH #{idx} | Topics: {topics}] {text}")
+                    else:
+                        when = entry.get("timestamp") or clock.stamp(entry.get("date")) or ""
+                        who = "You" if entry.get("role") == "model" else "Person"
+                        stamp = f" [{when}]" if when else ""
+                        chat_lines.append(f"[{label}]{stamp} {who}: {text}")
+                if chat_lines:
+                    sections.append("\n".join(chat_lines))
+
+        missing = [cid for cid in ids if cid not in loaded_ids]
+        if missing:
+            found = await ctx.db.messages.find(
+                {"chat_id": {"$in": missing}}
+            ).sort("date", -1).to_list(NEARBY_MESSAGES)
+            if found:
+                sections.append("\n".join(
+                    f"[{names[m['chat_id']]}] [{clock.stamp(m.get('date'))}] "
+                    f"{'You' if m.get('role') == 'model' else 'Person'}: {(m.get('text') or '')}"
+                    for m in reversed(found)
+                ))
+
+        if not sections:
+            return ""
+        lines = "\n\n".join(sections)
         return ("--- CHATS THAT BELONG TO THIS ONE ---\nYou are the same here and in these chats and remember all of them. People there may have other names than here. "
-                f"The last things that were said there (`search_history` finds older ones):\n{lines}")
+                f"Their history (compacted into epochs when long, just like this chat; `search_history` finds specific older messages):\n{lines}")
 
     @tool(read_only=True, in_voice=True)
     async def search_history(self, ctx: Context, query: str, limit: int = 10) -> dict:

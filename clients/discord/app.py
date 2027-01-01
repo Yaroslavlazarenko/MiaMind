@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 MB = 1024 * 1024
 MAX_MEDIA, MAX_PDF, MAX_PICTURE = int(4.5 * MB), 14 * MB, 25 * MB
 INVITATION_HOURS = 48
+REJOIN_MINUTES = 30
 RIGHTS = discord.Permissions(
     view_channel=True, send_messages=True, send_messages_in_threads=True, embed_links=True, attach_files=True,
     read_message_history=True, add_reactions=True, connect=True, speak=True, use_voice_activation=True)
@@ -70,6 +71,7 @@ class DiscordClient(ChatClient):
         self._invitations, self._servers = mia.db.db["discord_invitations"], mia.db.db["discord_servers"]
         self._stopped = asyncio.Event()
         self._connection: Optional[asyncio.Task] = None
+        self._rejoined_on_ready = False
         self.handle = ""
         self.bot = Bot(self)
         self.voice = Voice(mia, self)
@@ -119,11 +121,50 @@ class DiscordClient(ChatClient):
 
     async def on_ready(self) -> None:
         self.handle = f"@{self.bot.user.display_name}"
+        now = datetime.utcnow()
+        rejoin_cutoff = now - timedelta(minutes=REJOIN_MINUTES)
+        rejoin_targets = []
         # Calls that nobody has ended: Mia crashed while she was in them. This also comes after a reconnect, when calls go on
-        for server in await self._servers.find({"call.left_at": None, "call.channel": {"$exists": True}}).to_list(None):
-            if not self.voice.call(server["_id"]):
-                await self.remember_call(server["_id"], server["call"]["channel"], RESTART)
+        for server in await self._servers.find({"call.channel": {"$exists": True}}).to_list(None):
+            call = server.get("call") or {}
+            guild_id = server["_id"]
+            if self.voice.call(guild_id):
+                continue
+            was_crashed = call.get("left_at") is None
+            was_restarted = call.get("why") == RESTART and call.get("left_at") and call["left_at"] >= rejoin_cutoff
+            if was_crashed:
+                await self.remember_call(
+                    guild_id, call["channel"], RESTART, song=call.get("song"),
+                    channel_id=call.get("channel_id"), music=call.get("music"),
+                )
+            if not self._rejoined_on_ready and (was_crashed or was_restarted):
+                rejoin_targets.append((guild_id, call))
+        self._rejoined_on_ready = True
+        for guild_id, call in rejoin_targets:
+            await self._rejoin_call(guild_id, call)
         logger.info(f"Listening to Discord as {self.bot.user} on {len(self.bot.guilds)} server(s)")
+
+    async def _rejoin_call(self, guild_id: int, call: dict) -> None:
+        if not self._mia.live or self.voice.call(guild_id):
+            return
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            return
+        cid = call.get("channel_id")
+        channel = guild.get_channel(cid) if cid else None
+        if not isinstance(channel, discord.VoiceChannel):
+            channel = next((c for c in guild.voice_channels if c.name == call.get("channel")), None)
+        if not isinstance(channel, discord.VoiceChannel):
+            return
+        if not any(not m.bot for m in channel.members):
+            return
+        logger.info(f"Rejoining voice channel {channel.name} on {guild.name} after restart")
+        if problem := await self.voice.join(
+            channel,
+            "Тебя только что перезагрузили по техническим причинам, и ты сразу вернулась обратно в этот канал.",
+            music=call.get("music"),
+        ):
+            logger.warning(f"Could not rejoin voice channel {channel.name} on {guild.name}: {problem}")
 
     # --- messages ---
 
@@ -292,13 +333,28 @@ class DiscordClient(ChatClient):
     async def set_comes_by_herself(self, guild_id: int, enabled: bool) -> None:
         await self._servers.update_one({"_id": guild_id}, {"$set": {"comes_by_herself": enabled}}, upsert=True)
 
-    async def remember_call(self, guild_id: int, channel: str, ended: str = "", song: Optional[str] = None) -> None:
+    async def remember_call(self, guild_id: int, channel: str, ended: str = "", song: Optional[str] = None,
+                            channel_id: Optional[int] = None, music: Optional[dict] = None) -> None:
         """Mia has entered a voice channel or, with a reason, left it."""
         try:
-            await self._servers.update_one({"_id": guild_id}, {"$set": {"call": {
-                "channel": channel, "left_at": datetime.utcnow() if ended else None, "why": ended, "song": song}}}, upsert=True)
+            doc = {"channel": channel, "left_at": datetime.utcnow() if ended else None, "why": ended, "song": song}
+            if channel_id is not None:
+                doc["channel_id"] = channel_id
+            if music is not None:
+                doc["music"] = music
+            await self._servers.update_one({"_id": guild_id}, {"$set": {"call": doc}}, upsert=True)
         except Exception as e:
             logger.error(f"Could not remember a voice call: {e!r}")
+
+    async def update_call_music(self, guild_id: int, music: Optional[dict]) -> None:
+        """Persist current music queue and position while Mia is in the channel."""
+        try:
+            await self._servers.update_one(
+                {"_id": guild_id, "call.left_at": None},
+                {"$set": {"call.music": music, "call.song": (f"{music['songs'][0]['performer']} - {music['songs'][0]['title']}".strip(" -") if music and music.get("songs") else None)}},
+            )
+        except Exception as e:
+            logger.debug(f"Could not update live call music: {e!r}")
 
     async def last_call(self, guild_id: int) -> dict:
         """The last voice call that is over, if it was today."""

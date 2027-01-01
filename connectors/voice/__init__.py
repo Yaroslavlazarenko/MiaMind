@@ -17,7 +17,13 @@ class Voices(Connector):
         self._speech = TTSService(config)
 
     async def prompt(self, ctx: Context) -> str:
-        return "" if ctx.aloud else "If you want to send a voice message, you MUST call the `send_voice(text_to_speak)` tool. Do not simulate it in text."
+        if ctx.aloud:
+            return ""
+        return (
+            "If you want to send a voice message, you MUST call the `send_voice(text_to_speak)` tool. Do not simulate it in text. "
+            "If you also need to attach links, sources, code, or written notes alongside a voice message, put ONLY that written part in your final text reply — "
+            "it will be delivered right after the voice note; otherwise leave the final text empty instead of repeating what you spoke."
+        )
 
     @tool
     async def send_voice(self, ctx: Context, text_to_speak: str, instruction: str = "", language: str = "auto",
@@ -55,5 +61,9 @@ class Voices(Connector):
             })
         return ToolResult({
             "result": "Voice generated and enqueued for sending.",
-            "instruction": "The voice message is already generated and queued for delivery. Do NOT call send_voice again unless a separate second voice note is explicitly needed. Finish your response now.",
+            "instruction": (
+                "The voice message is already generated and queued for delivery. Do NOT call send_voice again unless a separate second voice note is explicitly needed. "
+                "Finish your response now: leave your final text empty unless you need to attach written links, sources, code, or details that were not spoken aloud "
+                "(do NOT repeat the voice script or write filler like 'sent a voice')."
+            ),
         }, outbox=[Voice(sound, text_to_speak)])

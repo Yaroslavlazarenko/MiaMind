@@ -40,13 +40,17 @@ SILENCE = b"\xf8\xff\xfe"       # sent at the end of speech, never encrypted end
 MAX_BUFFER = 2 * RATE * 2       # two seconds of 16-bit sound per person
 KEEPALIVE_SECONDS = 5
 LATE_SECONDS = 0.08             # packets come every 20 ms; after this pause somebody has stopped speaking
-VAD_CHUNK_BYTES = 1024          # 512 samples (32 ms) at 16 kHz mono, fixed by Silero VAD v5
+VAD_CHUNK_BYTES = 1024          # 512 samples (32 ms) at 16 kHz mono, fixed by Silero VAD v6
 VAD_START = 0.45                # speech probability to open the gate
 VAD_KEEP = 0.30                 # hysteresis threshold so soft syllables stay open
 VAD_MIN_SPEECH_CHUNKS = 2       # 64 ms consecutive speech before opening: rejects single clicks/pops
 VAD_PREROLL_CHUNKS = 10         # ~320 ms before onset so first consonants/syllables are never clipped
 VAD_HANGOVER_CHUNKS = 10        # ~320 ms tail after speech so word endings and brief pauses stay intact
 VAD_RESET_SECONDS = 1.0         # silence gap after which RNN state and pre-roll are reset
+VAD_AGC_TARGET_DB = -20.0
+VAD_AGC_MAX_GAIN_DB = 18.0
+VAD_AGC_FLOOR_DB = -68.0
+VAD_AGC_PEAK_CEIL = 0.85
 
 
 class SpeechGate:
@@ -63,6 +67,7 @@ class SpeechGate:
         self._speech_run = 0
         self._hangover = 0
         self._last_at = 0.0
+        self._agc_gain = 1.0
 
     def reset(self) -> None:
         self._pending.clear()
@@ -70,8 +75,26 @@ class SpeechGate:
         self._active = False
         self._speech_run = 0
         self._hangover = 0
+        self._agc_gain = 1.0
         if self._detector is not None and hasattr(self._detector, "reset"):
             self._detector.reset()
+
+    def _normalize_for_vad(self, chunk: bytes) -> bytes:
+        x = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        if x.size == 0:
+            return chunk
+        rms = float(np.sqrt(np.mean(x * x)) + 1e-9)
+        cur_db = 20.0 * np.log10(rms)
+        desired = (
+            10.0 ** (min(VAD_AGC_MAX_GAIN_DB, max(0.0, VAD_AGC_TARGET_DB - cur_db)) / 20.0)
+            if cur_db > VAD_AGC_FLOOR_DB
+            else 1.0
+        )
+        peak = float(np.max(np.abs(x)) + 1e-9)
+        desired = min(desired, VAD_AGC_PEAK_CEIL / peak)
+        alpha = 1.0 if desired < self._agc_gain else 0.25
+        self._agc_gain = (1.0 - alpha) * self._agc_gain + alpha * desired
+        return (np.clip(x * self._agc_gain, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
 
     def push(self, pcm: bytes, now: Optional[float] = None) -> bytes:
         """Feed 16 kHz mono 16-bit PCM. Returns speech PCM to forward (empty bytes if suppressed)."""
@@ -86,7 +109,7 @@ class SpeechGate:
         while len(self._pending) >= VAD_CHUNK_BYTES:
             chunk = bytes(self._pending[:VAD_CHUNK_BYTES])
             del self._pending[:VAD_CHUNK_BYTES]
-            prob = float(self._detector(chunk))
+            prob = float(self._detector(self._normalize_for_vad(chunk)))
             if self._active:
                 out += chunk
                 if prob >= VAD_KEEP:

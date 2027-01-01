@@ -99,6 +99,55 @@ def test_hearing_people(monkeypatch):
     assert emitted == b"".join(chunks)  # full pre-roll + speech + hangover with zero clipped start
 
 
+def test_speech_gate_agc():
+    def rms_db(pcm_bytes):
+        x = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        return float(20.0 * np.log10(np.sqrt(np.mean(x * x)) + 1e-9))
+
+    def sine_chunk(target_db):
+        amp = 32768.0 * (10.0 ** (target_db / 20.0)) * np.sqrt(2.0)
+        wave = (np.sin(np.arange(512) * 2 * np.pi * 440 / 16000) * amp).astype(np.int16)
+        return wave.tobytes()
+
+    # Quiet signal (-62 dBFS, above floor) is boosted for VAD while output PCM stays byte-identical
+    quiet = sine_chunk(-62.0)
+    seen = []
+    probs = iter([0.1, 0.8, 0.8, 0.8])
+    gate = ears.SpeechGate(detector=lambda c: (seen.append(c), next(probs))[1])
+    emitted = b"".join(gate.push(quiet, now=1.0 + i * 0.032) for i in range(4))
+    assert emitted == quiet * 4  # pre-roll + active speech are untouched raw PCM
+    assert gate._agc_gain > 1.0
+    assert rms_db(seen[-1]) > rms_db(quiet) + 10.0
+    assert seen[-1] != quiet
+
+    # reset() restores unity gain
+    gate.reset()
+    assert gate._agc_gain == 1.0
+
+    # Signal below VAD_AGC_FLOOR_DB (-68 dBFS) is NOT boosted
+    floor_gate = ears.SpeechGate(detector=lambda _: 0.0)
+    very_quiet = sine_chunk(-75.0)
+    norm_very_quiet = floor_gate._normalize_for_vad(very_quiet)
+    assert floor_gate._agc_gain == 1.0
+    assert rms_db(norm_very_quiet) <= rms_db(very_quiet) + 0.5
+
+    # Peak safety: spike chunk is capped by VAD_AGC_PEAK_CEIL (no clipping)
+    spike = np.full(512, 20, dtype=np.int16)
+    spike[0] = 20000
+    spike_bytes = spike.tobytes()
+    peak_gate = ears.SpeechGate(detector=lambda _: 0.0)
+    peak_gate._agc_gain = 10.0 ** (ears.VAD_AGC_MAX_GAIN_DB / 20.0)  # start at max boost
+    norm_spike = np.frombuffer(peak_gate._normalize_for_vad(spike_bytes), dtype=np.int16)
+    assert np.max(np.abs(norm_spike)) <= int(ears.VAD_AGC_PEAK_CEIL * 32768) + 2
+    assert peak_gate._agc_gain < 10.0 ** (ears.VAD_AGC_MAX_GAIN_DB / 20.0)
+
+    # With real Silero VAD, loud white noise stays suppressed
+    if ears.SileroVoiceActivityDetector is not None:
+        rng = np.random.default_rng(42)
+        noise = rng.normal(0, 500, size=16000).astype(np.int16).tobytes()
+        assert ears.SpeechGate().push(noise, now=2.0) == b""
+
+
 def test_encryption_library_fits():
     """From 0.2 on davey waits for calls that discord.py 2.7.1 does not make, and everything stays silent."""
     assert discord.__version__ != "2.7.1" or not hasattr(ears.davey.DaveSession, "execute_transition")
@@ -131,9 +180,9 @@ def test_one_speaker_after_the_other():
         return [e for i, e in enumerate(found) if not i or e != found[i - 1]]
     assert go(1) == [] and go(0.4, 1) == ["Оля"]
     assert go(0.4, 1, 2) == ["Оля"]     # both speak: Ян is kept for later
-    assert go(0.6) == ["quiet", "Ян", "quiet"] and go(0.2) == ["quiet"] and go(0.6) == ["quiet", "end"]
+    assert go(0.52) == ["quiet", "Ян", "quiet"] and go(0.6) == ["quiet", "end"]
     go(5, 1)
-    assert go(1.2) == ["quiet"] and go(0.4) == ["quiet", "end"]  # people who tell something may think in between
+    assert go(0.8) == ["quiet"] and go(0.4) == ["quiet", "end"]  # people who tell something may think in between
     assert go(0.2, 2) == ["Ян"] and go(0.2) == ["quiet"] and go(0.4, 1) == ["quiet", "Оля"]
     assert go(16, 1, 2)[-2:] == ["Оля", "Ян"]  # nobody has to wait for ever
     assert go(3)[-1] == "end" and go(0.1, 7) == [None]
@@ -350,7 +399,10 @@ def test_delivery(tmp_path):
     assert [p[:2] for p in channel.posts] == [("Держи", "mia.png"), (None, "Кто_то - Песня.mp3"), ("А - Б\nhttp://x", None)]
     assert sent[0].photo_id == "5-101-9" and channel.reactions == [(3, "🔥")]
     channel = Channel()
-    assert deliver(channel, Answer("то же", [Voice(b"x", "привет")]))[0].text.endswith("привет") and len(channel.posts) == 1
+    assert deliver(channel, Answer("Привет!", [Voice(b"x", "привет")]))[0].text.endswith("привет") and len(channel.posts) == 1
+    channel = Channel()
+    sent_voice = deliver(channel, Answer("Ссылки: https://t.me/a/1", [Voice(b"x", "привет")]))
+    assert [s.text for s in sent_voice] == ["🎤 [Голосовое]: привет", "Ссылки: https://t.me/a/1"] and len(channel.posts) == 2
 
 
 def test_delivery_trouble():
@@ -648,3 +700,193 @@ def test_voice_and_text_channels_share_the_memory():
         assert "без Яна" not in await prompt(1) + await prompt(2) and "в шесть" in str(await call(2, "recall_memory", topic="Рыбалка"))
         await client.close()
     with_mia(scenario)
+
+
+@needs_mongo
+def test_rejoins_voice_channel_after_restart_and_crash(monkeypatch):
+    class Call:
+        def __init__(self, mia, client, channel, connection):
+            self.channel, self.connection, self.ended, self.song, self.chat = channel, connection, "", None, None
+
+        async def run(self, occasion):
+            await asyncio.sleep(60)
+
+    async def connect(self, **_):
+        return NS(channel=self)
+
+    monkeypatch.setattr(voice, "Call", Call)
+
+    async def scenario(mia, _):
+        mia.live = object()
+        people_count = [1]
+        rights = NS(view_channel=True, connect=True, speak=True)
+        fake_cls = type("FakeVoice", (discord.VoiceChannel,), {
+            "members": property(lambda self: [NS(bot=False, id=i) for i in range(people_count[0])]),
+            "permissions_for": lambda self, who: rights,
+        })
+        channel = object.__new__(fake_cls)
+        channel.id, channel.name = 777, "Основной"
+        guild = NS(id=3, me="me", name="Сервер", voice_channels=[channel], get_channel=lambda cid: channel if cid == 777 else None)
+        type(channel).guild, type(channel).connect = guild, connect
+
+        def start():
+            client = app.DiscordClient(NS(discord_token="x", owner_chat=""), mia, None)
+            client.bot._connection.user = NS(id=99, display_name="Mia")
+            client.bot.get_guild = lambda gid: guild if gid == 3 else None
+            client.bot._connection._guilds = {3: guild}
+            return client
+
+        # 1. Clean restart rejoins occupied channel
+        c1 = start()
+        assert await c1.voice.join(channel) == ""
+        await c1.stop()
+
+        c2 = start()
+        await c2.on_ready()
+        assert c2.voice.call(3) and c2.voice.call(3).channel.id == 777
+
+        # 2. Unclean crash (left_at is None) also rejoins on startup
+        await c2._servers.update_one({"_id": 3}, {"$set": {"call": {"channel": "Основной", "channel_id": 777, "left_at": None, "why": ""}}})
+        c3 = start()
+        await c3.on_ready()
+        assert c3.voice.call(3) and c3.voice.call(3).channel.id == 777
+
+        # 3. Empty channel is NOT rejoined after restart
+        await c3.stop()
+        people_count[0] = 0
+        c4 = start()
+        await c4.on_ready()
+        assert c4.voice.call(3) is None
+
+        # 4. Voluntary leave is NOT rejoined even when channel is occupied
+        people_count[0] = 1
+        await c4.remember_call(3, "Основной", "you were asked to leave, or the conversation was over", channel_id=777)
+        c5 = start()
+        await c5.on_ready()
+        assert c5.voice.call(3) is None
+
+        await c2.voice.close()
+        await c3.voice.close()
+
+    with_mia(scenario)
+
+
+def test_mouth_snapshot_and_restore_resumes_from_offset(tmp_path):
+    speaker = Speaker()
+    m1 = mouth.Mouth(speaker)
+    first = song(tmp_path, "first", 4.0)
+    second = song(tmp_path, "second", 1.0)
+    assert m1.add(first) == 0 and m1.add(second) == 1
+    m1.volume(42)
+    m1.repeat(True)
+    assert len(speaker.frames(60)) == 60  # 1.2s played
+    snap = m1.snapshot()
+    assert snap and snap["volume"] == 42 and snap["repeat"] is True and snap["paused"] is False
+    assert snap["offset"] >= 1.1
+    assert [s["title"] for s in snap["songs"]] == ["first", "second"]
+
+    speaker2 = Speaker()
+    m2 = mouth.Mouth(speaker2)
+    assert m2.restore(snap) is True
+    assert m2.status() == {"playing": "x - first", "paused": False, "repeat": True, "volume_percent": 42, "next": ["x - second"]}
+    # Restored playback starts from ~1.2s offset and does not repeat forever once repeat is disabled
+    m2.repeat(False)
+    rem = 0
+    while speaker2.frames(1):
+        rem += 1
+    # 2.8s of first (~140 frames) + 1.0s of second (~50 frames) = ~190 frames (would be ~250 if restarted from 0s)
+    assert 150 <= rem <= 215, rem
+
+
+@needs_mongo
+def test_rejoin_and_channel_switch_preserve_playing_music(monkeypatch, tmp_path):
+    first = song(tmp_path, "track1", 2.0)
+
+    class Call:
+        def __init__(self, mia, client, channel, connection):
+            self.channel, self.connection, self.ended, self.song, self.chat = channel, connection, "", None, None
+            self.mouth = mouth.Mouth(Speaker())
+            self.music = None
+            self.pending_music = None
+
+        async def run(self, occasion):
+            if self.pending_music:
+                self.mouth.restore(self.pending_music)
+                self.pending_music = None
+            try:
+                await asyncio.sleep(60)
+            finally:
+                self.song = self.mouth.status()["playing"]
+                self.music = self.mouth.snapshot() if self.ended in voice.KEEP_MUSIC_REASONS else None
+                self.mouth.close()
+
+    async def connect(self, **_):
+        return NS(channel=self)
+
+    monkeypatch.setattr(voice, "Call", Call)
+
+    async def scenario(mia, _):
+        mia.live = object()
+        rights = NS(view_channel=True, connect=True, speak=True)
+        members = [NS(bot=False, id=1)]
+        ch1 = object.__new__(type("FakeV1", (discord.VoiceChannel,), {
+            "members": property(lambda self: members),
+            "permissions_for": lambda self, who: rights,
+        }))
+        ch1.id, ch1.name = 701, "Основной"
+        ch2 = object.__new__(type("FakeV2", (discord.VoiceChannel,), {
+            "members": property(lambda self: members),
+            "permissions_for": lambda self, who: rights,
+        }))
+        ch2.id, ch2.name = 702, "Музыка"
+        guild = NS(
+            id=3, me="me", name="Сервер",
+            voice_channels=[ch1, ch2],
+            get_channel=lambda cid: ch1 if cid == 701 else ch2 if cid == 702 else None,
+        )
+        type(ch1).guild, type(ch1).connect = guild, connect
+        type(ch2).guild, type(ch2).connect = guild, connect
+
+        def start():
+            client = app.DiscordClient(NS(discord_token="x", owner_chat=""), mia, None)
+            client.bot._connection.user = NS(id=99, display_name="Mia")
+            client.bot.get_guild = lambda gid: guild if gid == 3 else None
+            client.bot._connection._guilds = {3: guild}
+            return client
+
+        # 1. Music playing in ch1 -> switching to ch2 keeps music playing
+        c1 = start()
+        assert await c1.voice.join(ch1) == ""
+        c1.voice.call(3).mouth.add(first)
+        c1.voice.call(3).mouth.volume(55)
+        assert await c1.voice.join(ch2) == ""
+        await asyncio.sleep(0.02)
+        assert c1.voice.call(3).mouth.status()["playing"] == "x - track1"
+        assert c1.voice.call(3).mouth.status()["volume_percent"] == 55
+
+        # 2. Restart -> automatic rejoin restores the same music and volume
+        await c1.stop()
+        c2 = start()
+        await c2.on_ready()
+        await asyncio.sleep(0.02)
+        rejoined = c2.voice.call(3)
+        assert rejoined and rejoined.channel.id == 702
+        assert rejoined.mouth.status()["playing"] == "x - track1"
+        assert rejoined.mouth.status()["volume_percent"] == 55
+
+        # 3. Crash (left_at is None with saved music) -> automatic rejoin restores music too
+        saved_snap = rejoined.mouth.snapshot()
+        await c2._servers.update_one({"_id": 3}, {"$set": {"call": {
+            "channel": "Музыка", "channel_id": 702, "left_at": None, "why": "", "music": saved_snap,
+        }}})
+        c3 = start()
+        await c3.on_ready()
+        await asyncio.sleep(0.02)
+        assert c3.voice.call(3).mouth.status()["playing"] == "x - track1"
+
+        await c2.voice.close()
+        await c3.voice.close()
+
+    with_mia(scenario)
+
+

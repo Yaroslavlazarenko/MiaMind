@@ -92,6 +92,11 @@ def _tiktok(s):
     return TikTok(s.llm, s.transcription)
 
 
+def _telegram_search(s):
+    from connectors.telegram_search import TelegramSearch
+    return TelegramSearch(s.config)
+
+
 def _mcp(s):
     from connectors.mcp import MCP
     return MCP(s.config, s.db)
@@ -99,7 +104,7 @@ def _mcp(s):
 
 # The order is the order in the prompt; when two tools share a name, the first one wins
 FACTORIES = {"memory": _memory, "accounts": _accounts, "groups": _groups, "research": _research, "diary": _diary, "tasks": _tasks, "background": _background, "history": _history, "media": _media,
-             "voice": _voice, "images": _images, "music": _music, "jukebox": _jukebox, "tiktok": _tiktok, "mcp": _mcp}
+             "voice": _voice, "images": _images, "music": _music, "jukebox": _jukebox, "tiktok": _tiktok, "telegram_search": _telegram_search, "mcp": _mcp}
 
 
 def create(services: Services) -> list:

@@ -2,6 +2,7 @@
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import re
 from typing import Any, AsyncIterator, Optional
 
 from core.llm import Media
@@ -43,6 +44,19 @@ class Answer:
     text: str = ""
     outbox: list = field(default_factory=list)
     failed: bool = False  # the model could not answer; the text is an apology
+
+
+def _normalize_for_voice_cmp(value: str) -> str:
+    return re.sub(r"[^\w]+", " ", (value or "").lower()).strip()
+
+
+def is_redundant_voice_text(text: str, voice_text: str) -> bool:
+    """True if companion text only repeats what was already spoken in a voice note."""
+    norm_text = _normalize_for_voice_cmp(text)
+    if not norm_text:
+        return True
+    norm_voice = _normalize_for_voice_cmp(voice_text)
+    return bool(norm_voice) and norm_text in norm_voice
 
 
 @dataclass

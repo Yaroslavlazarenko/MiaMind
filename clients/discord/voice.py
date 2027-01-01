@@ -1,7 +1,9 @@
 """Mia in Discord voice channels: coming, talking, leaving."""
 import asyncio
 import logging
+import os
 import time
+from datetime import datetime
 from typing import Any, Optional
 
 import discord
@@ -9,6 +11,7 @@ import discord
 from clients.discord.ears import RATE, Ears
 from clients.discord.floor import Floor
 from clients.discord.mouth import Mouth
+from connectors.music.youtube import MusicService
 from core.tools import Person
 from core.voice_chat import VoiceChat
 
@@ -22,6 +25,14 @@ LISTEN_AGAIN_SECONDS = 60    # after the music has waited for nothing
 BUSY_SECONDS = 20            # the music does not wait longer for a tool
 RESTART = "you were restarted for technical reasons; nobody sent you away"
 LOST_SECONDS = 45            # the connection is gone, or somebody has thrown Mia out
+MUSIC_SAVE_SECONDS = 10      # persist playback position periodically so crashes keep music position
+KEEP_MUSIC_REASONS = frozenset({
+    "",
+    RESTART,
+    "you were called to another channel",
+    "your voice broke down because of a technical problem",
+    "the connection was lost, or somebody disconnected you",
+})
 
 
 class Patience:
@@ -67,6 +78,10 @@ class Call:
         self._leaving = False
         self.ended = ""  # why, for Mia
         self.song = None  # what was playing then
+        self.music: Optional[dict] = None
+        self.pending_music: Optional[dict] = None
+        self._client = client
+        self._bg: set[asyncio.Task] = set()
 
     def people(self) -> list:
         return [person(m) for m in self.connection.channel.members if not m.bot]
@@ -78,19 +93,58 @@ class Call:
         self.connection.listen()
         await self._wait_for_keys()
         self.mouth.open()
+        if self.pending_music:
+            if not self.mouth.restore(self.pending_music, start=True):
+                self._schedule_bg(self._restore_missing_music(self.pending_music))
+            self.pending_music = None
         talking = asyncio.create_task(self.chat.run(occasion))
         try:
             await self._pass_sound(talking)
         finally:
+            for t in list(self._bg):
+                t.cancel()
             talking.cancel()
             result = (await asyncio.gather(talking, return_exceptions=True))[0]
             if isinstance(result, Exception):
                 self.ended = "your voice broke down because of a technical problem"
                 logger.critical(f"The conversation in {self.channel} ended: {result}")
             self.song = self.mouth.status()["playing"]
+            self.music = self.mouth.snapshot() if self.ended in KEEP_MUSIC_REASONS else None
             self.mouth.close()
             logger.info(f"Left {self.channel}. Packets: {dict(self.connection.counts)}")
             await self.connection.disconnect(force=True)
+
+    def _schedule_bg(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    async def _restore_missing_music(self, state: dict) -> None:
+        service = MusicService()
+        repaired = []
+        for item in state.get("songs") or []:
+            path = item.get("path") or ""
+            if path and os.path.exists(path):
+                repaired.append(item)
+                continue
+            if item.get("generated") or not path:
+                continue
+            vid = os.path.splitext(os.path.basename(path))[0]
+            if not vid:
+                continue
+            try:
+                dl_path, title, performer = await service.download_track(track_id=vid, as_mp3=False)
+                if dl_path and os.path.exists(dl_path):
+                    repaired.append({
+                        **item,
+                        "path": dl_path,
+                        "title": item.get("title") or title,
+                        "performer": item.get("performer") or performer,
+                    })
+            except Exception as e:
+                logger.warning(f"Could not re-download music {vid} for resume: {e!r}")
+        if repaired:
+            self.mouth.restore({**state, "songs": repaired})
 
     async def _wait_for_keys(self) -> None:
         until = time.monotonic() + KEYS_SECONDS
@@ -108,7 +162,8 @@ class Call:
         samples = int(RATE * PIECE_SECONDS)
         patience, floor = Patience(self.mouth, self.chat), Floor(self.chat, self._find)
         now = time.monotonic()
-        company_at, connected_at, quiet_since, next_at, left_at = now, now, now, now, 0.0
+        company_at, connected_at, quiet_since, next_at, left_at, music_saved_at = now, now, now, now, 0.0, now
+        last_saved_music = None
         while not talking.done():
             next_at += PIECE_SECONDS
             await asyncio.sleep(max(0.0, next_at - time.monotonic()))
@@ -122,6 +177,12 @@ class Call:
                 company_at = now
             if self.mouth.has_music:  # people are listening
                 quiet_since = now
+            if now - music_saved_at >= MUSIC_SAVE_SECONDS and hasattr(self._client, "update_call_music"):
+                music_saved_at = now
+                snap = self.mouth.snapshot()
+                if snap != last_saved_music:
+                    last_saved_music = snap
+                    self._schedule_bg(self._client.update_call_music(self.channel.guild.id, snap))
             if self._leaving:  # after the goodbye is spoken
                 left_at = left_at or now
                 if (self.mouth.is_empty and now - left_at > 4) or now - left_at > 20:
@@ -151,7 +212,7 @@ class Voice:
     def call(self, guild_id: int) -> Optional[Call]:
         return self._calls.get(guild_id, (None, None))[0]
 
-    async def join(self, channel: Any, occasion: str = "") -> str:
+    async def join(self, channel: Any, occasion: str = "", music: Optional[dict] = None) -> str:
         """Enter a channel. Returns what went wrong, or an empty text."""
         if not self._mia.live:
             return "Voice is not set up: a Gemini key is missing."
@@ -168,6 +229,12 @@ class Voice:
             return "You are entering a channel on this server right now."
         self._joining.add(guild_id)
         try:
+            if music is None and current and hasattr(current, "mouth"):
+                music = current.mouth.snapshot()
+            elif music is None and not current and hasattr(self._client, "last_call"):
+                last = await self._client.last_call(guild_id)
+                if last.get("music") and last.get("why") in KEEP_MUSIC_REASONS and (datetime.utcnow() - last["left_at"]).total_seconds() < 300:
+                    music = last["music"]
             await self.leave(guild_id, "you were called to another channel")
             connection = await channel.connect(cls=Ears, timeout=30, self_deaf=False)
         except Exception as e:
@@ -176,7 +243,12 @@ class Voice:
         finally:
             self._joining.discard(guild_id)
         call = Call(self._mia, self._client, channel, connection)
-        await self._client.remember_call(guild_id, channel.name)
+        if music:
+            if call.mouth.restore(music, start=False):
+                call.pending_music = None
+            else:
+                call.pending_music = music
+        await self._client.remember_call(guild_id, channel.name, channel_id=channel.id, music=music)
         task = asyncio.create_task(self._run(guild_id, call, occasion))
         self._calls[guild_id] = (call, task)
         task.add_done_callback(lambda t: self._ended(guild_id, t))
@@ -187,7 +259,10 @@ class Voice:
         try:
             await call.run(occasion)
         finally:
-            await self._client.remember_call(guild_id, call.channel.name, call.ended or "of a technical problem", call.song)
+            await self._client.remember_call(
+                guild_id, call.channel.name, call.ended or "of a technical problem", call.song,
+                channel_id=call.channel.id, music=getattr(call, "music", None),
+            )
 
     def _ended(self, guild_id: int, task: asyncio.Task) -> None:
         if self._calls.get(guild_id, (None, None))[1] is task:

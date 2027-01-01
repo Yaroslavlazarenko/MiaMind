@@ -13,7 +13,7 @@ from aiogram.utils.chat_action import ChatActionSender
 
 from clients.telegram.formatting import MAX_CAPTION, is_permission_error, reaction, split_html
 from core import clock
-from core.client import Answer, NotAllowed, NotDelivered, Sent
+from core.client import Answer, NotAllowed, NotDelivered, Sent, is_redundant_voice_text
 from core.tools import Audio, ClientAction, Image, Voice
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,9 @@ class Delivery:
             result = None
             try:
                 if isinstance(item, Voice):
-                    result, text = await self._voice(item), ""
+                    result = await self._voice(item)
+                    if is_redundant_voice_text(text, item.text):
+                        text = ""
                 elif isinstance(item, Image):
                     result, text = await self._image(item, text)
                 elif isinstance(item, Audio):

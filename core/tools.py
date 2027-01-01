@@ -96,6 +96,7 @@ class Context:
     aloud: bool = False  # talking in a voice channel
     # Descriptions of avatars and the like, prepared by the client
     profile: dict = field(default_factory=dict)
+    job: Any = None      # core.jobs.JobProgress when running as (or eligible to become) a background job
 
     @property
     def nearby(self) -> dict:

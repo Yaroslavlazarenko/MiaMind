@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Optional
 import discord
 
 from core import clock
-from core.client import Answer, NotAllowed, NotDelivered, Sent
+from core.client import Answer, NotAllowed, NotDelivered, Sent, is_redundant_voice_text
 from core.tools import Audio, ClientAction, Image, Voice
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,9 @@ async def deliver(channel: Any, answer: Answer, reply_to: Optional[int] = None) 
         result = None
         try:
             if isinstance(item, Voice):
-                result, text = await post(f"🎤 [Голосовое]: {item.text}", file=discord.File(io.BytesIO(item.data), "mia.ogg")), ""
+                result = await post(f"🎤 [Голосовое]: {item.text}", file=discord.File(io.BytesIO(item.data), "mia.ogg"))
+                if is_redundant_voice_text(text, item.text):
+                    text = ""
             elif isinstance(item, Image):
                 caption = text if not item.caption or item.caption in text else f"{item.caption}\n\n{text}".strip()
                 caption, text = (caption, "") if len(caption) <= MAX_TEXT else (item.caption[:MAX_TEXT], text)

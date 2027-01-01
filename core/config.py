@@ -40,6 +40,7 @@ class Config(BaseSettings):
     image_model: str = "gemini-3.1-flash-image"
 
     groq_api_key: str = ""  # speech recognition
+    exa_api_key: str = ""   # optional web search key (also used for public Telegram group search)
     mcp_servers_config: str = "{}"
 
     mongo_uri: str = "mongodb://localhost:27017"

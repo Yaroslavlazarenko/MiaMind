@@ -142,7 +142,8 @@ class Mia:
                 if not await client.can_send(chat.id):
                     logger.info(f"Not allowed to write to chat {chat.id}, only remembering")
                     return await self._remember(chat, items)
-                if not await self.gatekeeper.wants_answer(self.context(chat, client), batch.text):
+                has_code = await self.groups.has_open_code(chat.id, batch.text)
+                if not has_code and not await self.gatekeeper.wants_answer(self.context(chat, client), batch.text):
                     return await self._remember(chat, items)
 
             async with client.typing(chat.id):
@@ -165,6 +166,7 @@ class Mia:
     async def _answer_or_detach(self, ctx: Context, batch: Batch) -> Optional[Answer]:
         """The answer, or None if it takes long and goes on in a session of its own."""
         photos = [i.photo_id for i in batch.items if i.photo_id]
+        ctx.job = jobs.JobProgress()
         working = asyncio.create_task(self.agent.answer(ctx, batch.text, batch.media, photos))
         try:
             done, _ = await asyncio.wait([working], timeout=jobs.PATIENCE_SECONDS)

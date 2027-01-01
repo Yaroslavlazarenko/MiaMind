@@ -61,7 +61,7 @@ def pick_best_entry(
 logger = logging.getLogger(__name__)
 
 class MusicService:
-    CACHE_DIR = "/tmp/music_cache"
+    CACHE_DIR = "/app/data/music_cache" if os.path.isdir("/app/data") and os.access("/app/data", os.W_OK) else "/tmp/music_cache"
     KEEP_SECONDS = 24 * 3600
     MAX_SECONDS = 2 * 3600  # longer than any song: streams and day-long mixes would fill the disk
     # YouTube asks servers to "confirm you're not a bot"; cookies of a signed-in account get past that.

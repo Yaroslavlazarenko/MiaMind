@@ -26,6 +26,7 @@ services:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - EXA_API_KEY=${EXA_API_KEY:-}
       - MCP_SERVERS_CONFIG=${MCP_SERVERS_CONFIG:-{}}
     volumes:
       # Logs and cookies stay on the host; the code is only in the image

@@ -22,7 +22,7 @@ class GeminiLive(LiveModel):
         self._url = f"{base.replace('http', 'ws', 1)}{PATH}?model={model}"
         self._key, self._model, self._voice = key, model, voice
 
-    async def connect(self, system: str, tools: list) -> "GeminiSession":
+    async def connect(self, system: str, tools: list, *, auto_vad: bool = False) -> "GeminiSession":
         setup: dict = {
             "model": f"models/{self._model}",
             "generationConfig": {
@@ -30,8 +30,8 @@ class GeminiLive(LiveModel):
                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self._voice}}}},
             "systemInstruction": {"parts": [{"text": system}]},
             "inputAudioTranscription": {}, "outputAudioTranscription": {},
-            # We say ourselves when speech begins and ends: the model's own detection cuts off the beginnings of phrases
-            "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
+            # Main session sets speech boundaries manually; Attention can use server-side VAD for real-time reactions
+            "realtimeInputConfig": {"automaticActivityDetection": {"disabled": not auto_vad}},
             "contextWindowCompression": {"slidingWindow": {}},
         }
         if tools:

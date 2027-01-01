@@ -93,8 +93,11 @@ def test_picture_has_one_comment():
 
 
 def test_voice_replaces_text_and_music_keeps_it():
-    sent, bot, _ = deliver(Answer("то же самое", [Voice(b"x", "привет")]))
-    assert [s.text for s in sent] == ["🎤 [Голосовое]: привет"] and not bot.sent("send_message")
+    sent, bot, _ = deliver(Answer("Привет!", [Voice(b"x", "Привет")]))
+    assert [s.text for s in sent] == ["🎤 [Голосовое]: Привет"] and not bot.sent("send_message")
+    sent, bot, _ = deliver(Answer("Ссылки: https://t.me/a/1", [Voice(b"x", "Привет")]))
+    assert [s.text for s in sent] == ["🎤 [Голосовое]: Привет", "Ссылки: https://t.me/a/1"]
+    assert bot.sent("send_message")[0]["text"] == "Ссылки: https://t.me/a/1"
     sent, bot, _ = deliver(Answer("Лови", [Audio("Песня", "Кто-то", url="http://x")]))
     assert [s.text for s in sent] == ["🎵 [Музыка]: Кто-то - Песня", "Лови"]
     _, bot, _ = deliver(Answer("Лови", [Audio("Песня", "Мия", url="http://x", generated=True)]))

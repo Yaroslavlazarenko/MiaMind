@@ -284,6 +284,7 @@ class DatabaseManager:
         self.scheduled_tasks = self.db['scheduled_tasks']
         self.links = self.db['links']
         self.diary = self.db['diary']
+        self.music_history = self.db['music_history']
 
     async def _setup_indexes(self):
         """Create necessary indexes for performance."""
@@ -301,6 +302,7 @@ class DatabaseManager:
             await self.auto_memory.create_index([("chat_id", 1), ("topic", 1)], unique=True)
             await self.scheduled_tasks.create_index([("chat_id", 1), ("status", 1)])
             await self.scheduled_tasks.create_index([("status", 1), ("next_run_at", 1)])
+            await self.music_history.create_index([("chat_id", 1), ("at", -1)])
             logger.info("MongoDB indexes created successfully.")
         except Exception as e:
             logger.error(f"Error creating MongoDB indexes: {e}")
@@ -774,6 +776,45 @@ class DatabaseManager:
 
     MAX_SCHEDULED_TASKS_PER_CHAT = 5
     MIN_RECURRING_INTERVAL_MINUTES = 30
+    MAX_PREPARE_LEAD_MINUTES = 180
+
+    @staticmethod
+    def _parse_schedule_time(run_at_datetime: str) -> Optional[datetime]:
+        from datetime import timezone, timedelta
+        from zoneinfo import ZoneInfo
+
+        odessa_tz = ZoneInfo("Europe/Kyiv")
+        clean = (run_at_datetime or "").strip()
+        if not clean:
+            return None
+        if len(clean) <= 5 and ":" in clean:
+            try:
+                parts = clean.split(":")
+                h, m = int(parts[0]), int(parts[1])
+                now_local = datetime.now(odessa_tz)
+                target = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
+                if target <= now_local:
+                    target += timedelta(days=1)
+                return target.astimezone(timezone.utc)
+            except Exception:
+                return None
+        try:
+            clean_iso = clean.replace(" ", "T")
+            dt = datetime.fromisoformat(clean_iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=odessa_tz)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _normalize_prepare_lead(minutes: Optional[int]) -> Optional[int]:
+        if minutes is None:
+            return None
+        val = int(minutes)
+        if val <= 0:
+            return None
+        return min(val, DatabaseManager.MAX_PREPARE_LEAD_MINUTES)
 
     async def create_scheduled_task(
         self,
@@ -785,7 +826,8 @@ class DatabaseManager:
         run_at_datetime: Optional[str] = None,
         is_recurring: bool = False,
         interval_minutes: Optional[int] = None,
-        is_group: bool = False
+        is_group: bool = False,
+        prepare_lead_minutes: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Create a scheduled task with chat limit and recurring interval enforcement."""
         import secrets
@@ -809,6 +851,8 @@ class DatabaseManager:
             if not interval_minutes or interval_minutes < self.MIN_RECURRING_INTERVAL_MINUTES:
                 interval_minutes = max(int(interval_minutes or 60), self.MIN_RECURRING_INTERVAL_MINUTES)
 
+        lead_minutes = self._normalize_prepare_lead(prepare_lead_minutes)
+
         # 3. Calculate initial execution time (next_run_at)
         now_utc = datetime.now(timezone.utc)
         next_run_at = None
@@ -816,28 +860,7 @@ class DatabaseManager:
         if delay_minutes is not None and delay_minutes > 0:
             next_run_at = now_utc + timedelta(minutes=delay_minutes)
         elif run_at_datetime:
-            clean = run_at_datetime.strip()
-            # Handle "HH:MM"
-            if len(clean) <= 5 and ":" in clean:
-                try:
-                    parts = clean.split(":")
-                    h, m = int(parts[0]), int(parts[1])
-                    now_local = datetime.now(ODESSA_TZ)
-                    target = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
-                    if target <= now_local:
-                        target += timedelta(days=1)
-                    next_run_at = target.astimezone(timezone.utc)
-                except Exception:
-                    pass
-            else:
-                try:
-                    clean_iso = clean.replace(" ", "T")
-                    dt = datetime.fromisoformat(clean_iso)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=ODESSA_TZ)
-                    next_run_at = dt.astimezone(timezone.utc)
-                except Exception:
-                    pass
+            next_run_at = self._parse_schedule_time(run_at_datetime)
 
         if not next_run_at:
             # Fallback default: interval or 10 minutes
@@ -858,6 +881,7 @@ class DatabaseManager:
             "task_description": task_description,
             "is_recurring": is_recurring,
             "interval_minutes": interval_minutes if is_recurring else None,
+            "prepare_lead_minutes": lead_minutes,
             "next_run_at": next_run_at,
             "last_run_at": None,
             "created_at": datetime.now(timezone.utc),
@@ -876,6 +900,7 @@ class DatabaseManager:
             "next_run_at": f"{local_run_str} (время Одессы)",
             "is_recurring": is_recurring,
             "interval_minutes": interval_minutes if is_recurring else None,
+            "prepare_minutes_before": lead_minutes,
             "active_tasks_in_chat": active_count + 1,
             "max_tasks_allowed": self.MAX_SCHEDULED_TASKS_PER_CHAT
         }
@@ -892,7 +917,10 @@ class DatabaseManager:
         """Cancel and delete a scheduled task by ID in the given chat."""
         result = await self.scheduled_tasks.update_one(
             {"_id": task_id, "chat_id": chat_id, "status": "active"},
-            {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow()}}
+            {
+                "$set": {"status": "cancelled", "cancelled_at": datetime.utcnow()},
+                "$unset": {"prepared": "", "prep_retry_count": "", "next_prep_at": ""},
+            }
         )
         return result.modified_count > 0
 
@@ -902,9 +930,10 @@ class DatabaseManager:
         task_id: str,
         new_description: Optional[str] = None,
         new_next_run_at: Optional[datetime] = None,
-        new_interval_minutes: Optional[int] = None
+        new_interval_minutes: Optional[int] = None,
+        new_prepare_lead_minutes: Optional[int] = None,
     ) -> bool:
-        """Update description, schedule time, or recurrence interval of an active task."""
+        """Update description, schedule time, recurrence interval, or preparation lead of an active task."""
         update_fields: Dict[str, Any] = {}
         if new_description:
             update_fields["task_description"] = new_description
@@ -912,15 +941,85 @@ class DatabaseManager:
             update_fields["next_run_at"] = new_next_run_at
         if new_interval_minutes is not None:
             update_fields["interval_minutes"] = new_interval_minutes
+        if new_prepare_lead_minutes is not None:
+            update_fields["prepare_lead_minutes"] = self._normalize_prepare_lead(new_prepare_lead_minutes)
 
         if not update_fields:
             return False
 
+        update_op: Dict[str, Any] = {"$set": update_fields}
+        if new_description or new_next_run_at or new_prepare_lead_minutes is not None:
+            update_op["$unset"] = {"prepared": "", "prep_retry_count": "", "next_prep_at": ""}
+
         result = await self.scheduled_tasks.update_one(
             {"_id": task_id, "chat_id": chat_id, "status": "active"},
-            {"$set": update_fields}
+            update_op
         )
         return result.modified_count > 0
+
+    async def get_tasks_to_prepare(self, now: datetime) -> List[Dict[str, Any]]:
+        """Find active tasks with `prepare_lead_minutes > 0` whose preparation window is open."""
+        from datetime import timedelta
+
+        cursor = self.scheduled_tasks.find({
+            "status": "active",
+            "prepare_lead_minutes": {"$gt": 0},
+            "next_run_at": {"$gt": now},
+        }).sort("next_run_at", 1).limit(20)
+        candidates = await cursor.to_list(None)
+        ready: List[Dict[str, Any]] = []
+        now_utc = now if now.tzinfo else now.replace(tzinfo=None)
+        for task in candidates:
+            lead = int(task.get("prepare_lead_minutes") or 0)
+            if lead <= 0:
+                continue
+            run_at = task.get("next_run_at")
+            if run_at is None:
+                continue
+            run_cmp = run_at.replace(tzinfo=None) if run_at.tzinfo else run_at
+            now_cmp = now_utc.replace(tzinfo=None) if now_utc.tzinfo else now_utc
+            if now_cmp < run_cmp - timedelta(minutes=lead):
+                continue
+            prepared = task.get("prepared") or {}
+            prep_for = prepared.get("for_run_at")
+            if prep_for is not None:
+                prep_cmp = prep_for.replace(tzinfo=None) if prep_for.tzinfo else prep_for
+                if prep_cmp == run_cmp:
+                    continue
+            next_prep = task.get("next_prep_at")
+            if next_prep is not None:
+                next_prep_cmp = next_prep.replace(tzinfo=None) if next_prep.tzinfo else next_prep
+                if now_cmp < next_prep_cmp:
+                    continue
+            ready.append(task)
+        return ready
+
+    async def save_prepared_scheduled_task(self, task_id: str, prepared: Dict[str, Any]) -> bool:
+        """Persist a prepared answer for an active task's upcoming run."""
+        result = await self.scheduled_tasks.update_one(
+            {"_id": task_id, "status": "active"},
+            {
+                "$set": {"prepared": prepared, "last_error": None},
+                "$unset": {"prep_retry_count": "", "next_prep_at": ""},
+            }
+        )
+        return result.modified_count > 0
+
+    async def set_scheduled_task_prep_failed(
+        self,
+        task_id: str,
+        error: str,
+        next_prep_at: Optional[datetime],
+        prep_retry_count: int,
+    ) -> None:
+        """Schedule a preparation retry before `next_run_at`, or record the prep failure."""
+        fields: Dict[str, Any] = {"last_error": error, "prep_retry_count": prep_retry_count}
+        if next_prep_at is not None:
+            fields["next_prep_at"] = next_prep_at
+        await self.scheduled_tasks.update_one(
+            {"_id": task_id, "status": "active"},
+            {"$set": fields}
+        )
 
     async def get_due_scheduled_tasks(self, now: datetime) -> List[Dict[str, Any]]:
         """Find active tasks whose scheduled run time has arrived."""
@@ -945,7 +1044,13 @@ class DatabaseManager:
                 "last_run_at": now,
                 "last_error": error
             },
-            "$unset": {"retry_count": "", "scheduled_for": ""}
+            "$unset": {
+                "retry_count": "",
+                "scheduled_for": "",
+                "prepared": "",
+                "prep_retry_count": "",
+                "next_prep_at": "",
+            }
         }
         if is_recurring and next_run_at:
             update_doc["$set"]["next_run_at"] = next_run_at
@@ -975,13 +1080,49 @@ class DatabaseManager:
         if scheduled_for:
             fields.update(scheduled_for=scheduled_for, retry_count=retry_count)
         else:
-            update_doc["$unset"] = {"retry_count": "", "scheduled_for": ""}
+            update_doc["$unset"] = {
+                "retry_count": "",
+                "scheduled_for": "",
+                "prepared": "",
+                "prep_retry_count": "",
+                "next_prep_at": "",
+            }
         # The filter matters: the user may have cancelled the task while it was running
         await self.scheduled_tasks.update_one({"_id": task_id, "status": "active"}, update_doc)
 
     async def get_recent_messages(self, chat_id: int, limit: int = 10) -> List[Dict[str, Any]]:
         """Retrieve the most recent messages for a chat in chronological order."""
         cursor = self.messages.find({"chat_id": chat_id}).sort("_id", -1).limit(limit)
+        docs = await cursor.to_list(length=limit)
+        docs.reverse()
+        return docs
+
+    async def record_played_music(
+        self,
+        chat_id: Any,
+        track_id: str,
+        title: str,
+        performer: str = "",
+        query: str = "",
+        max_entries: int = 30,
+    ) -> None:
+        """Persist played track history per chat so repeats stay blocked across restarts and sessions."""
+        await self.music_history.insert_one({
+            "chat_id": chat_id,
+            "track_id": track_id or "",
+            "title": title or "",
+            "performer": performer or "",
+            "query": query or "",
+            "at": datetime.utcnow(),
+        })
+        cursor = self.music_history.find({"chat_id": chat_id}, {"_id": 1}).sort("at", -1).skip(max_entries)
+        stale_ids = [doc["_id"] for doc in await cursor.to_list(length=50)]
+        if stale_ids:
+            await self.music_history.delete_many({"_id": {"$in": stale_ids}})
+
+    async def get_recent_music(self, chat_id: Any, limit: int = 20) -> List[Dict[str, Any]]:
+        """Retrieve recently played tracks for a chat in chronological order (oldest to newest)."""
+        cursor = self.music_history.find({"chat_id": chat_id}).sort("at", -1).limit(limit)
         docs = await cursor.to_list(length=limit)
         docs.reverse()
         return docs

@@ -39,6 +39,21 @@ class Groups:
         return {i: f"{place(i).capitalize()} group {title}" for pair in self._pairs or [] if chat_id in pair
                 for i, title in pair.items() if i != chat_id}
 
+    async def has_open_code(self, chat_id: Any, text: str) -> bool:
+        """True when text contains an active link code issued for another group."""
+        plain = _plain(text)
+        if len(plain) < 8:
+            return False
+        cutoff = datetime.utcnow() - timedelta(minutes=CODE_MINUTES)
+        for req in await self._requests.find(
+            {"open": True, "chat": {"$ne": chat_id}, "at": {"$gt": cutoff}},
+            {"code": 1},
+        ).to_list(None):
+            code = req.get("code")
+            if code and code in plain:
+                return True
+        return False
+
     def nearby(self, client: Any, chat_id: Any) -> dict:
         """Everything that may be known in this chat: channels beside it, linked groups, and the open channels beside those.
         A closed channel is known in another group only if exactly this channel was linked."""
